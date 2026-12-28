@@ -1,0 +1,14 @@
+{
+  "name": "oxiwire",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Small real-time library: Rust sockets, rooms and WebRTC signaling with a JavaScript API",
+  "license": "MIT",
+  "main": "index.js",
+  "exports": { ".": "./index.js", "./client": "./client/index.js", "./webrtc": "./client/webrtc.js" },
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "build": "cargo build --release && node scripts/copy.js",
+    "test": "node --test"
+  }
+}
