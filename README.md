@@ -1,11 +1,11 @@
-# Oxiwire
+# Archilles
 
 A small real-time library. Rust handles sockets, rooms, broadcasts and WebRTC signaling; you write your app in JavaScript. Not wire-compatible with Socket.IO.
 
 ## Install
 
 ```bash
-npm install https://github.com/Ibeneme/oxiwire/releases/download/v0.1.0/oxiwire-0.1.0.tgz
+npm install https://github.com/Ibeneme/archilles/releases/download/v0.1.0/archilles-0.1.0.tgz
 ```
 
 The release includes prebuilt add-ons for macOS (arm64, x64), Linux with glibc (arm64, x64) and Windows (x64). On anything else, such as Alpine, build from source. Needs Node 22 or newer.
@@ -33,7 +33,7 @@ npm test
 ## Server
 
 ```js
-const { createServer } = require('oxiwire');
+const { createServer } = require('archilles');
 
 (async () => {
   const io = await createServer({
@@ -56,7 +56,7 @@ const { createServer } = require('oxiwire');
 ## Client
 
 ```js
-import { connect } from 'oxiwire/client';
+import { connect } from 'archilles/client';
 
 const socket = connect('wss://example.com/?token=YOUR_TOKEN');
 socket.on('connect', () => socket.request('join', 'lobby'));
@@ -68,7 +68,7 @@ The client reconnects on its own. `emit` returns `false` while offline; nothing 
 ## WebRTC
 
 ```js
-import { createPeer } from 'oxiwire/webrtc';
+import { createPeer } from 'archilles/webrtc';
 
 const peer = createPeer(socket, otherId, { polite: false }); // the other side uses polite: true
 const channel = peer.fast(); // both sides must call this
@@ -90,7 +90,7 @@ const channel = peer.fast(); // both sides must call this
 
 ## Benchmark
 
-`bench/run.js` compares Oxiwire with Socket.IO on your own machine:
+`bench/run.js` compares Archilles with Socket.IO on your own machine:
 
 ```bash
 npm run build
@@ -100,14 +100,14 @@ node bench/run.js
 
 Apple M1, Node 22, Socket.IO 4.8.4, 200 local clients, 100-character messages, median of 3 runs of 2,000 broadcasts:
 
-| Sending pattern | Oxiwire | Socket.IO |
+| Sending pattern | Archilles | Socket.IO |
 |---|---|---|
 | Bursts of 50 broadcasts, messages per second | 996,000 | 362,000 |
 | Bursts of 50, server CPU time | 1,024 ms | 1,096 ms |
 | One broadcast at a time, messages per second | 137,000 | 221,000 |
 | One at a time, server CPU time | 5,636 ms | 1,222 ms |
 
-Oxiwire is faster for bursts. Socket.IO is faster and uses much less CPU for single, spaced-out broadcasts. Measure your own traffic before you switch.
+Archilles is faster for bursts. Socket.IO is faster and uses much less CPU for single, spaced-out broadcasts. Measure your own traffic before you switch.
 
 ## License
 

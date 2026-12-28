@@ -2,7 +2,7 @@ const { existsSync } = require('node:fs');
 const { join } = require('node:path');
 
 // A local build wins over the prebuilt add-on shipped in releases.
-const local = join(__dirname, 'oxiwire.node');
+const local = join(__dirname, 'archilles.node');
 const native = require(existsSync(local) ? local : `./prebuilds/${process.platform}-${process.arch}.node`);
 
 async function createServer({ port = 3000, host = '0.0.0.0', maxMessagesPerSecond = 100, authorize = () => ({}) } = {}) {
@@ -28,7 +28,7 @@ async function createServer({ port = 3000, host = '0.0.0.0', maxMessagesPerSecon
       socket.user = user;
       onConnection(socket);
     } catch (e) {
-      console.error('[oxiwire] authorize or connection handler error:', e);
+      console.error('[archilles] authorize or connection handler error:', e);
       return server.disconnect(id);
     }
     socket.ready = true;
@@ -44,12 +44,12 @@ async function createServer({ port = 3000, host = '0.0.0.0', maxMessagesPerSecon
         : (value) => server.send(socket.id, JSON.stringify(['a', ackId, value]));
       await socket.handlers.get(name)?.(data, reply);
     } catch (e) {
-      console.error('[oxiwire] bad message or handler error:', e.message);
+      console.error('[archilles] bad message or handler error:', e.message);
     }
   }
 
   async function closed(socket) {
-    try { await socket.handlers.get('disconnect')?.(); } catch (e) { console.error('[oxiwire] disconnect handler error:', e); }
+    try { await socket.handlers.get('disconnect')?.(); } catch (e) { console.error('[archilles] disconnect handler error:', e); }
   }
 
   server = await native.listen(host, port, maxMessagesPerSecond, ({ kind, id, data }) => {

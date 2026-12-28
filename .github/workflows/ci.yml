@@ -28,7 +28,7 @@ jobs:
       - run: cargo build --release --locked
       - run: node scripts/copy.js
       - run: npm test
-      - run: node -e "fs.renameSync('oxiwire.node', process.platform + '-' + process.arch + '.node')"
+      - run: node -e "fs.renameSync('archilles.node', process.platform + '-' + process.arch + '.node')"
       - uses: actions/upload-artifact@v7
         with:
           name: prebuild-${{ matrix.target }}
@@ -49,12 +49,12 @@ jobs:
       - run: npm pack
       - name: Check that the package installs and loads
         run: |
-          tgz="$PWD/$(ls oxiwire-*.tgz)"
+          tgz="$PWD/$(ls archilles-*.tgz)"
           mkdir "$RUNNER_TEMP/app" && cd "$RUNNER_TEMP/app" && npm init -y && npm install "$tgz"
-          node -e "require('oxiwire').createServer({ port: 0 }).then((io) => { console.log('port', io.port); io.close(); })"
-          node --input-type=module -e "import 'oxiwire/client'; import 'oxiwire/webrtc';"
+          node -e "require('archilles').createServer({ port: 0 }).then((io) => { console.log('port', io.port); io.close(); })"
+          node --input-type=module -e "import 'archilles/client'; import 'archilles/webrtc';"
       - uses: actions/upload-artifact@v7
-        with: { name: package, path: oxiwire-*.tgz, if-no-files-found: error }
+        with: { name: package, path: archilles-*.tgz, if-no-files-found: error }
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -66,6 +66,6 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with: { name: package }
-      - run: gh release create "$GITHUB_REF_NAME" oxiwire-*.tgz --repo "$GITHUB_REPOSITORY" --title "Oxiwire $GITHUB_REF_NAME" --generate-notes
+      - run: gh release create "$GITHUB_REF_NAME" archilles-*.tgz --repo "$GITHUB_REPOSITORY" --title "Archilles $GITHUB_REF_NAME" --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}

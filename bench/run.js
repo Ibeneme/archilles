@@ -9,7 +9,7 @@ const RUNS = 3;
 async function serve(kind) {
   let broadcast, port;
   const text = 'x'.repeat(100);
-  if (kind === 'oxiwire') {
+  if (kind === 'archilles') {
     const io = await require('../index.js').createServer({ port: 0, host: '127.0.0.1' });
     io.on('connection', (s) => s.join('r'));
     broadcast = () => io.to('r').emit('m', text);
@@ -42,7 +42,7 @@ async function measure(kind, burst) {
   let got = 0, target = Infinity, done;
   const open = () => new Promise((resolve, reject) => {
     setTimeout(() => reject(new Error('client could not connect')), 10000).unref();
-    const ws = new WebSocket(`ws://127.0.0.1:${port}${kind === 'oxiwire' ? '/' : '/socket.io/?EIO=4&transport=websocket'}`);
+    const ws = new WebSocket(`ws://127.0.0.1:${port}${kind === 'archilles' ? '/' : '/socket.io/?EIO=4&transport=websocket'}`);
     ws.onclose = () => { reject(new Error('client dropped')); if (target !== Infinity) throw new Error('client dropped mid-run'); };
     ws.onmessage = ({ data }) => {
       if (data.startsWith('["e"') || data.startsWith('42')) { if (++got === target) done(); }
@@ -72,7 +72,7 @@ async function measure(kind, burst) {
 async function main() {
   const median = (a) => a.sort((x, y) => x - y)[a.length >> 1];
   for (const burst of [50, 1]) {
-    const results = { oxiwire: [], 'socket.io': [] };
+    const results = { archilles: [], 'socket.io': [] };
     for (let i = 0; i < RUNS; i++) for (const kind in results) results[kind].push(await measure(kind, burst));
     for (const kind in results) {
       console.log(`burst ${burst}  ${kind.padEnd(9)}  ${Math.round(median(results[kind].map((r) => r.rate))).toLocaleString('en')} msg/s  ${Math.round(median(results[kind].map((r) => r.cpu)))} ms server CPU`);
