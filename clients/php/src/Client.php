@@ -2,15 +2,15 @@
 
 declare(strict_types=1);
 
-namespace Oxiwire;
+namespace Archilles;
 
-class OxiwireException extends \RuntimeException {}
+class ArchillesException extends \RuntimeException {}
 /** The server no longer knows this session. */
-class GoneException extends OxiwireException {}
-class RefusedException extends OxiwireException {}
-class TimeoutException extends OxiwireException {}
+class GoneException extends ArchillesException {}
+class RefusedException extends ArchillesException {}
+class TimeoutException extends ArchillesException {}
 /** The request never completed. */
-class NetworkException extends OxiwireException {}
+class NetworkException extends ArchillesException {}
 
 /** Wrap bytes in this to send them as binary. Binary data also arrives in it. */
 final class Bytes
@@ -18,7 +18,7 @@ final class Bytes
     public function __construct(public readonly string $data) {}
 }
 
-/** Client for Oxiwire servers over plain HTTP. See PROTOCOL.md. JSON objects arrive as arrays. */
+/** Client for Archilles servers over plain HTTP. See PROTOCOL.md. JSON objects arrive as arrays. */
 final class Client
 {
     public ?string $id = null;
@@ -92,7 +92,7 @@ final class Client
                 }
             } catch (RefusedException $e) {
                 throw $e;
-            } catch (OxiwireException $e) {
+            } catch (ArchillesException $e) {
                 if (microtime(true) >= $deadline) {
                     throw $e;
                 }
@@ -129,7 +129,7 @@ final class Client
                 throw $e;
             } catch (TimeoutException) {
                 continue;
-            } catch (OxiwireException) {
+            } catch (ArchillesException) {
                 $this->lost();
                 usleep((int) (min(10, 0.25 * 2 ** min($failures++, 6)) * random_int(500000, 1000000)));
             }
@@ -147,7 +147,7 @@ final class Client
             if ($this->token !== null) {
                 $this->call("$this->token.close", '[]', 2);
             }
-        } catch (OxiwireException) {
+        } catch (ArchillesException) {
             // The server drops the session on its own.
         }
         $this->token = $this->id = null;
@@ -237,7 +237,7 @@ final class Client
             throw new GoneException('session ended');
         }
         if ($status !== 200) {
-            throw new OxiwireException("HTTP $status");
+            throw new ArchillesException("HTTP $status");
         }
         return json_decode($text, true, 512, JSON_THROW_ON_ERROR);
     }

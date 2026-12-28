@@ -1,4 +1,4 @@
-# Oxiwire
+# Archilles
 
 A real-time library with rooms, reconnects, saved messages and WebRTC signaling. Rust handles the connections; you write your server in JavaScript or TypeScript. Clients exist for JavaScript, Python, Go, PHP, Ruby and Swift, and because it is plain WebSocket, [any other client can connect too](PROTOCOL.md).
 
@@ -11,35 +11,35 @@ The server runs on Node 22.13 or newer. Prebuilt for macOS (arm64, x64), Linux w
 **JavaScript and TypeScript**, server and client:
 
 ```bash
-npm install https://github.com/Ibeneme/oxiwire/releases/download/v0.2.0/oxiwire-0.2.0.tgz
+npm install https://github.com/Ibeneme/archilles/releases/download/v0.2.0/archilles-0.2.0.tgz
 ```
 
 **Python** 3.10 or newer:
 
 ```bash
-pip install "git+https://github.com/Ibeneme/oxiwire@v0.2.0#subdirectory=clients/python"
+pip install "git+https://github.com/Ibeneme/archilles@v0.2.0#subdirectory=clients/python"
 ```
 
 **Go** 1.23 or newer:
 
 ```bash
-go get github.com/Ibeneme/oxiwire/clients/go@v0.2.0
+go get github.com/Ibeneme/archilles/clients/go@v0.2.0
 ```
 
 **PHP** 8.1 or newer:
 
 ```bash
-composer config repositories.oxiwire vcs https://github.com/Ibeneme/oxiwire
-composer require ibeneme/oxiwire:^0.2
+composer config repositories.archilles vcs https://github.com/Ibeneme/archilles
+composer require ibeneme/archilles:^0.2
 ```
 
 **Ruby and Rails**, Ruby 3.1 or newer, in your Gemfile:
 
 ```ruby
-gem "oxiwire", git: "https://github.com/Ibeneme/oxiwire", tag: "v0.2.0", glob: "clients/ruby/*.gemspec"
+gem "archilles", git: "https://github.com/Ibeneme/archilles", tag: "v0.2.0", glob: "clients/ruby/*.gemspec"
 ```
 
-**Swift** (iOS 15, macOS 12): add the package `https://github.com/Ibeneme/oxiwire`, version 0.2.0.
+**Swift** (iOS 15, macOS 12): add the package `https://github.com/Ibeneme/archilles`, version 0.2.0.
 
 | Client | WebSocket | Reconnect | HTTP fallback | Recovery | Saved messages |
 |---|---|---|---|---|---|
@@ -52,7 +52,7 @@ gem "oxiwire", git: "https://github.com/Ibeneme/oxiwire", tag: "v0.2.0", glob: "
 ## Server
 
 ```js
-const { createServer } = require('oxiwire');
+const { createServer } = require('archilles');
 
 (async () => {
   const io = await createServer({
@@ -77,7 +77,7 @@ Also available: `socket.request(name, data)` waits for a reply from the client, 
 ## Clients
 
 ```js
-import { connect } from 'oxiwire/client';
+import { connect } from 'archilles/client';
 
 const socket = connect('wss://example.com/?token=YOUR_TOKEN');
 socket.on('connect', () => socket.request('join', 'lobby')); // runs again after every reconnect
@@ -86,22 +86,22 @@ socket.emit('chat', { room: 'lobby', text: 'hi' }); // queued if offline
 ```
 
 ```python
-from oxiwire import Oxiwire
+from archilles import Archilles
 
-socket = Oxiwire("wss://example.com/?token=YOUR_TOKEN")  # inside a running event loop
+socket = Archilles("wss://example.com/?token=YOUR_TOKEN")  # inside a running event loop
 socket.on("chat", print)
 await socket.connected()
 await socket.request("join", "lobby")
 ```
 
 ```go
-c := oxiwire.Connect("wss://example.com/?token=YOUR_TOKEN", nil)
-c.On("chat", func(d oxiwire.Data, _ func(any)) { fmt.Println(string(d.JSON)) })
+c := archilles.Connect("wss://example.com/?token=YOUR_TOKEN", nil)
+c.On("chat", func(d archilles.Data, _ func(any)) { fmt.Println(string(d.JSON)) })
 _, err := c.Request(ctx, "join", "lobby")
 ```
 
 ```swift
-let socket = Oxiwire(URL(string: "wss://example.com/?token=YOUR_TOKEN")!)
+let socket = Archilles(URL(string: "wss://example.com/?token=YOUR_TOKEN")!)
 socket.on("chat") { data, _ in print(data) }
 _ = try await socket.request("join", "lobby")
 ```
@@ -122,13 +122,13 @@ io.of('/backend').on('connection', (socket) => {
 ```
 
 ```ruby
-Oxiwire.open("https://example.com/backend?key=#{ENV.fetch("BACKEND_KEY")}") do |io|
+Archilles.open("https://example.com/backend?key=#{ENV.fetch("BACKEND_KEY")}") do |io|
   io.request("to", ["order-42", "shipped", { eta: "Friday" }])
 end
 ```
 
 ```php
-$io = new Oxiwire\Client('https://example.com/backend?key=' . getenv('BACKEND_KEY'));
+$io = new Archilles\Client('https://example.com/backend?key=' . getenv('BACKEND_KEY'));
 $io->request('to', ['order-42', 'shipped', ['eta' => 'Friday']]);
 $io->close();
 ```
@@ -140,7 +140,7 @@ Each call makes about four short HTTP requests, so in Rails put it in a job.
 Events are sent once. For messages that must arrive, use a stream: they are saved first, numbered, and fetched again after any gap, long disconnect or server crash.
 
 ```js
-const { sqliteStore } = require('oxiwire/sqlite-store'); // or redisStore from oxiwire/redis-store
+const { sqliteStore } = require('archilles/sqlite-store'); // or redisStore from archilles/redis-store
 
 const io = await createServer({
   store: sqliteStore('messages.db'),
@@ -164,7 +164,7 @@ await socket.publish('orders:7', { note: 'leave at the door' }); // resolves onc
 Link servers directly, without Redis:
 
 ```js
-const { meshAdapter } = require('oxiwire/mesh');
+const { meshAdapter } = require('archilles/mesh');
 
 const adapter = await meshAdapter({
   port: 4000, // private network only: this traffic is not encrypted
@@ -174,14 +174,14 @@ const adapter = await meshAdapter({
 const io = await createServer({ port: 3000, adapter });
 ```
 
-Or through Redis, with `redisAdapter(client, subscriber)` from `oxiwire/redis-adapter`. Rooms, signals and saved messages then work across servers. Saved messages also need a store that all servers share.
+Or through Redis, with `redisAdapter(client, subscriber)` from `archilles/redis-adapter`. Rooms, signals and saved messages then work across servers. Saved messages also need a store that all servers share.
 
 WebSocket clients need no sticky sessions. Clients using the HTTP fallback do, and recovery only works when the client returns to the same server.
 
 ## WebRTC
 
 ```js
-import { createPeer } from 'oxiwire/webrtc';
+import { createPeer } from 'archilles/webrtc';
 
 const peer = createPeer(socket, otherId, { polite: false }); // the other side uses polite: true
 const channel = peer.fast(); // both sides must call this
@@ -219,7 +219,7 @@ The example is a chat at http://127.0.0.1:8080. Open it in two tabs.
 
 `npm install --prefix bench && node bench/run.js`. Apple M1, Node 22, Socket.IO 4.8.4, 200 local clients, 100-character messages, median of 3 runs of 2,000 rounds:
 
-| Test | Oxiwire | Socket.IO |
+| Test | Archilles | Socket.IO |
 |---|---|---|
 | Broadcasts in bursts of 50 | 1,315,857 msg/s, 93 ms CPU | 343,776 msg/s, 1,122 ms CPU |
 | One broadcast at a time | 157,144 msg/s, 1,492 ms CPU | 200,052 msg/s, 1,196 ms CPU |

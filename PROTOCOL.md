@@ -1,6 +1,6 @@
-# Oxiwire protocol, version 0.2
+# Archilles protocol, version 0.2
 
-Oxiwire speaks standard WebSocket (RFC 6455). Any WebSocket client can connect: there is no extra handshake and no required header. This is a complete browser client:
+Archilles speaks standard WebSocket (RFC 6455). Any WebSocket client can connect: there is no extra handshake and no required header. This is a complete browser client:
 
 ```js
 const ws = new WebSocket('wss://example.com/?token=YOUR_TOKEN');

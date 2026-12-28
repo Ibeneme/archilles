@@ -1,4 +1,4 @@
-"""Asyncio client for Oxiwire servers. See PROTOCOL.md."""
+"""Asyncio client for Archilles servers. See PROTOCOL.md."""
 import asyncio
 import base64
 import inspect
@@ -11,7 +11,7 @@ import uuid
 
 import websockets
 
-log = logging.getLogger("oxiwire")
+log = logging.getLogger("archilles")
 RESYNC_EVERY = 60
 RETRY_PUBLISH = 10
 
@@ -94,7 +94,7 @@ class _Poll:
         await self.__aexit__()
 
 
-class Oxiwire:
+class Archilles:
     """Create it inside a running event loop. It connects and reconnects on its own."""
 
     def __init__(self, url, queue=64, transports=("ws", "poll")):

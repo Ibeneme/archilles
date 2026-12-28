@@ -1,5 +1,5 @@
 import Foundation
-import Oxiwire
+import Archilles
 
 func check(_ ok: Bool, _ what: String) { if !ok { print("FAILED: \(what)"); exit(1) } }
 
@@ -7,7 +7,7 @@ func check(_ ok: Bool, _ what: String) { if !ok { print("FAILED: \(what)"); exit
 
 @MainActor func run() async throws {
     let seen = Seen()
-    let c = Oxiwire(URL(string: CommandLine.arguments[1])!)
+    let c = Archilles(URL(string: CommandLine.arguments[1])!)
     c.on("question") { d, reply in reply((d as! Int) + 1) }
     check(c.emit("echo", "queued before connecting"), "queue")
     check(try await c.request("echo", ["a": ["é", NSNull()]]) as? NSDictionary == ["a": ["é", NSNull()]], "json echo")

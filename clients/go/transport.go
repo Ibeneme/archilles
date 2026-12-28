@@ -1,4 +1,4 @@
-package oxiwire
+package archilles
 
 import (
 	"bytes"
@@ -50,7 +50,7 @@ type pollLink struct {
 	inbox    []json.RawMessage
 }
 
-var errGone = errors.New("oxiwire: session ended")
+var errGone = errors.New("archilles: session ended")
 
 func newPoll(url string) *pollLink {
 	return &pollLink{url: strings.Replace(url, "ws", "http", 1)}

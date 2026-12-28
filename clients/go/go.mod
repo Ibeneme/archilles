@@ -1,4 +1,4 @@
-module github.com/Ibeneme/oxiwire/clients/go
+module github.com/Ibeneme/archilles/clients/go
 
 go 1.23
 

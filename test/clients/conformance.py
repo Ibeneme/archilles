@@ -3,12 +3,12 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parents[2] / "clients/python"))
-from oxiwire import Oxiwire  # noqa: E402
+from archilles import Archilles  # noqa: E402
 
 
 async def main():
     polling = sys.argv[1] == "poll"
-    c = Oxiwire(sys.argv[-1], transports=("poll",) if polling else ("ws",))
+    c = Archilles(sys.argv[-1], transports=("poll",) if polling else ("ws",))
     c.on("question", lambda d: d + 1)
     assert c.emit("echo", "queued before connecting")
     await c.connected()

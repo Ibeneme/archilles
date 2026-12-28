@@ -3,9 +3,9 @@ require "net/http"
 require "openssl"
 require "securerandom"
 
-# Client for Oxiwire servers over plain HTTP. See PROTOCOL.md.
+# Client for Archilles servers over plain HTTP. See PROTOCOL.md.
 # Pass bytes as binary strings (String#b); everything else is sent as JSON.
-module Oxiwire
+module Archilles
   class Error < StandardError; end
   class Gone < Error; end # the server no longer knows this session
   class Refused < Error; end

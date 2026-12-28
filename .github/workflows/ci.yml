@@ -33,7 +33,7 @@ jobs:
       - run: node scripts/copy.js
       - run: npm test
         timeout-minutes: 5
-      - run: node -e "fs.renameSync('oxiwire.node', process.platform + '-' + process.arch + '.node')"
+      - run: node -e "fs.renameSync('archilles.node', process.platform + '-' + process.arch + '.node')"
       - uses: actions/upload-artifact@v7
         with:
           name: prebuild-${{ matrix.target }}
@@ -58,7 +58,7 @@ jobs:
       - run: composer validate --strict
       - name: Test every client against a real server
         run: |
-          export OXIWIRE_CLIENTS="{\"python\":[\".venv/bin/python\",\"test/clients/conformance.py\"],\"python poll\":[\".venv/bin/python\",\"test/clients/conformance.py\",\"poll\"],\"ruby\":[\"ruby\",\"test/clients/conformance.rb\"],\"php\":[\"php\",\"test/clients/conformance.php\"],\"go ws\":[\"$RUNNER_TEMP/conformance\",\"ws\"],\"go poll\":[\"$RUNNER_TEMP/conformance\",\"poll\"]}"
+          export ARCHILLES_CLIENTS="{\"python\":[\".venv/bin/python\",\"test/clients/conformance.py\"],\"python poll\":[\".venv/bin/python\",\"test/clients/conformance.py\",\"poll\"],\"ruby\":[\"ruby\",\"test/clients/conformance.rb\"],\"php\":[\"php\",\"test/clients/conformance.php\"],\"go ws\":[\"$RUNNER_TEMP/conformance\",\"ws\"],\"go poll\":[\"$RUNNER_TEMP/conformance\",\"poll\"]}"
           npm test
         env:
           REDIS_URL: redis://127.0.0.1:6379
@@ -74,7 +74,7 @@ jobs:
       - run: swift build --product conformance
       - run: npm test
         env:
-          OXIWIRE_CLIENTS: '{"swift":[".build/debug/conformance"]}'
+          ARCHILLES_CLIENTS: '{"swift":[".build/debug/conformance"]}'
 
   package:
     needs: [build, clients, swift]
@@ -90,12 +90,12 @@ jobs:
       - run: npm pack
       - name: Check that the package installs and loads
         run: |
-          tgz="$PWD/$(ls oxiwire-*.tgz)"
+          tgz="$PWD/$(ls archilles-*.tgz)"
           mkdir "$RUNNER_TEMP/app" && cd "$RUNNER_TEMP/app" && npm init -y && npm install "$tgz"
-          node -e "require('oxiwire').createServer({ port: 0 }).then((io) => { console.log('port', io.port); io.close(); })"
-          node --input-type=module -e "import 'oxiwire/client'; import 'oxiwire/webrtc'; import 'oxiwire/mesh'; import 'oxiwire/redis-adapter'; import 'oxiwire/redis-store'; import 'oxiwire/sqlite-store';"
+          node -e "require('archilles').createServer({ port: 0 }).then((io) => { console.log('port', io.port); io.close(); })"
+          node --input-type=module -e "import 'archilles/client'; import 'archilles/webrtc'; import 'archilles/mesh'; import 'archilles/redis-adapter'; import 'archilles/redis-store'; import 'archilles/sqlite-store';"
       - uses: actions/upload-artifact@v7
-        with: { name: package, path: oxiwire-*.tgz, if-no-files-found: error }
+        with: { name: package, path: archilles-*.tgz, if-no-files-found: error }
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -107,6 +107,6 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with: { name: package }
-      - run: gh release create "$GITHUB_REF_NAME" oxiwire-*.tgz --repo "$GITHUB_REPOSITORY" --title "Oxiwire $GITHUB_REF_NAME" --generate-notes
+      - run: gh release create "$GITHUB_REF_NAME" archilles-*.tgz --repo "$GITHUB_REPOSITORY" --title "Archilles $GITHUB_REF_NAME" --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}

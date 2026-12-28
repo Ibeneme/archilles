@@ -62,9 +62,9 @@ export interface ServerOptions<User> {
   maxQueue?: number;
   /** How long a dropped client keeps its rooms and missed messages. Default 0, off. */
   recoverMs?: number;
-  /** Links several servers. See oxiwire/mesh and oxiwire/redis-adapter. */
+  /** Links several servers. See archilles/mesh and archilles/redis-adapter. */
   adapter?: Adapter;
-  /** Saves messages. See oxiwire/sqlite-store and oxiwire/redis-store. */
+  /** Saves messages. See archilles/sqlite-store and archilles/redis-store. */
   store?: Store;
   /** Who may use a stream of saved messages. Default: nobody. */
   authorizeStream?: (socket: Socket<User>, stream: string, action: 'read' | 'write') => boolean | Promise<boolean>;

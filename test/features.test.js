@@ -35,7 +35,7 @@ async function client(t, port, options, query = '') {
 }
 async function online(...args) { const c = await client(...args); await next(c, 'connect'); return c; }
 function tmp() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'oxiwire-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'archilles-'));
   // At exit, because Windows cannot delete a database that is still open.
   process.on('exit', () => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch {} });
   return path.join(dir, 'log.db');
@@ -219,8 +219,8 @@ test('saved messages survive kill -9 in the middle of sending', opts, async (t) 
   assert.deepEqual([...got].sort((x, y) => x - y), range(100));
 });
 
-// Set OXIWIRE_CLIENTS to run other-language clients, e.g. '{"python":["python3","test/clients/conformance.py"]}'
-for (const [name, [command, ...args]] of Object.entries(JSON.parse(process.env.OXIWIRE_CLIENTS ?? '{}'))) {
+// Set ARCHILLES_CLIENTS to run other-language clients, e.g. '{"python":["python3","test/clients/conformance.py"]}'
+for (const [name, [command, ...args]] of Object.entries(JSON.parse(process.env.ARCHILLES_CLIENTS ?? '{}'))) {
   test(`${name} client`, { timeout: 30000 }, async (t) => {
     const store = sqliteStore(tmp());
     t.after(() => store.close());
@@ -269,7 +269,7 @@ test('two servers linked through Redis', { ...opts, skip: !process.env.REDIS_URL
   const { createClient } = require('redis');
   const { redisAdapter } = require('../adapter/redis.js');
   const { redisStore } = require('../store/redis.js');
-  const prefix = `oxiwire-test-${process.pid}`;
+  const prefix = `archilles-test-${process.pid}`;
   const make = async () => { const c = createClient({ url: process.env.REDIS_URL }); await c.connect(); t.after(() => c.destroy()); return c; };
   const clients = await Promise.all([make(), make(), make(), make()]);
   const store = redisStore(clients[0], prefix);

@@ -20,7 +20,7 @@ async function meshAdapter({ port, host = '0.0.0.0', peers, secret }) {
       links = peers.map((peer) => {
         const link = connect(`${peer}/?secret=${encodeURIComponent(secret)}`, { transports: ['ws'] });
         link.on('m', fn);
-        link.on('refused', () => console.error(`[oxiwire] ${peer} refused the mesh secret`));
+        link.on('refused', () => console.error(`[archilles] ${peer} refused the mesh secret`));
         return link;
       });
     },

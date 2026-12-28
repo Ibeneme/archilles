@@ -1,5 +1,5 @@
 const fs = require('fs');
-const file = { linux: 'liboxiwire.so', darwin: 'liboxiwire.dylib', win32: 'oxiwire.dll' }[process.platform];
+const file = { linux: 'libarchilles.so', darwin: 'libarchilles.dylib', win32: 'archilles.dll' }[process.platform];
 // Remove first: macOS kills processes that load a signed library overwritten in place.
-fs.rmSync('oxiwire.node', { force: true });
-fs.copyFileSync(`target/release/${file}`, 'oxiwire.node');
+fs.rmSync('archilles.node', { force: true });
+fs.copyFileSync(`target/release/${file}`, 'archilles.node');

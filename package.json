@@ -1,5 +1,5 @@
 {
-  "name": "oxiwire",
+  "name": "archilles",
   "version": "0.2.0",
   "description": "Real-time library: Rust sockets, rooms, saved messages and WebRTC signaling over plain WebSocket, with a JavaScript API",
   "license": "MIT",
@@ -33,7 +33,7 @@
   "types": "index.d.ts",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Ibeneme/oxiwire.git"
+    "url": "git+https://github.com/Ibeneme/archilles.git"
   },
   "keywords": [
     "websocket",
