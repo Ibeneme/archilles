@@ -64,7 +64,7 @@ jobs:
           REDIS_URL: redis://127.0.0.1:6379
 
   swift:
-    runs-on: macos-latest
+    runs-on: macos-15-intel # Apple Silicon machines are often unavailable
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
