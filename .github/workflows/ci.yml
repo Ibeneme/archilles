@@ -5,6 +5,10 @@ on:
     tags: ['v[0-9]*']
   pull_request:
 
+concurrency:
+  group: ${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -28,6 +32,7 @@ jobs:
       - run: cargo build --release --locked
       - run: node scripts/copy.js
       - run: npm test
+        timeout-minutes: 5
       - run: node -e "fs.renameSync('oxiwire.node', process.platform + '-' + process.arch + '.node')"
       - uses: actions/upload-artifact@v7
         with:

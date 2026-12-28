@@ -34,9 +34,10 @@ async function client(t, port, options, query = '') {
   return c;
 }
 async function online(...args) { const c = await client(...args); await next(c, 'connect'); return c; }
-function tmp(t) {
+function tmp() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'oxiwire-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  // At exit, because Windows cannot delete a database that is still open.
+  process.on('exit', () => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch {} });
   return path.join(dir, 'log.db');
 }
 // A TCP proxy whose connections can be cut without a goodbye, like a phone losing signal.
@@ -149,7 +150,7 @@ test('namespaces keep rooms apart and middleware can refuse', opts, async (t) =>
 });
 
 test('saved messages: history in pages, live, no duplicates, permissions', opts, async (t) => {
-  const store = sqliteStore(tmp(t));
+  const store = sqliteStore(tmp());
   t.after(() => store.close());
   const authorizeStream = (s, stream, action) => stream === 'news' || (stream === 'readonly' && action === 'read');
   const io = await start(t, { store, authorizeStream });
@@ -171,7 +172,7 @@ test('saved messages: history in pages, live, no duplicates, permissions', opts,
 });
 
 test('pruning old saved messages does not break readers or numbering', opts, async (t) => {
-  const store = sqliteStore(tmp(t));
+  const store = sqliteStore(tmp());
   t.after(() => store.close());
   const io = await start(t, { store, authorizeStream: () => true });
   for (const i of range(20)) await io.append('s', i);
@@ -186,7 +187,7 @@ test('pruning old saved messages does not break readers or numbering', opts, asy
 });
 
 test('publishing many messages at once stays under the rate limit', opts, async (t) => {
-  const store = sqliteStore(tmp(t));
+  const store = sqliteStore(tmp());
   t.after(() => store.close());
   const io = await start(t, { store, authorizeStream: () => true });
   const c = await online(t, io.port);
@@ -196,7 +197,7 @@ test('publishing many messages at once stays under the rate limit', opts, async 
 });
 
 test('saved messages survive kill -9 in the middle of sending', opts, async (t) => {
-  const file = tmp(t);
+  const file = tmp();
   const run = async (port) => {
     const child = fork(path.join(__dirname, 'clients', 'crash-server.js'), [file, port]);
     t.after(() => child.kill());
@@ -221,7 +222,7 @@ test('saved messages survive kill -9 in the middle of sending', opts, async (t) 
 // Set OXIWIRE_CLIENTS to run other-language clients, e.g. '{"python":["python3","test/clients/conformance.py"]}'
 for (const [name, [command, ...args]] of Object.entries(JSON.parse(process.env.OXIWIRE_CLIENTS ?? '{}'))) {
   test(`${name} client`, { timeout: 30000 }, async (t) => {
-    const store = sqliteStore(tmp(t));
+    const store = sqliteStore(tmp());
     t.after(() => store.close());
     let p;
     const io = await start(t, { recoverMs: 5000, store, authorizeStream: () => true }, (s) => {
@@ -255,7 +256,7 @@ async function twoServers(t, adapters, options) {
 test('two servers linked directly share rooms, signals and saved messages', opts, async (t) => {
   const free = () => new Promise((r) => { const s = net.createServer().listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => r(port)); }); });
   const ports = [await free(), await free()];
-  const file = tmp(t);
+  const file = tmp();
   const stores = [sqliteStore(file), sqliteStore(file)];
   t.after(() => stores.forEach((s) => s.close()));
   const adapters = await Promise.all([0, 1].map((i) => meshAdapter({
