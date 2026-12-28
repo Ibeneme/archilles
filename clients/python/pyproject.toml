@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "oxiwire"
+version = "0.2.0"
+description = "Python client for Oxiwire servers"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = ["websockets>=13"]
+
+[tool.setuptools]
+py-modules = ["oxiwire"]

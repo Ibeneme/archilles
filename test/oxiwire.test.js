@@ -78,10 +78,10 @@ test('server survives bad input, and clients cannot fake disconnect', { timeout:
   const { io, client } = await setup(t, (s) => s.on('disconnect', () => { disconnects++; events.emit('gone'); throw new Error('expected by test'); }));
   const raw = new WebSocket(`ws://127.0.0.1:${io.port}/?token=ok`);
   await once(raw, 'message');
-  ['not json', 'null', '{}', '["s"]', '["e","boom"]', '["e","disconnect"]'].forEach((m) => raw.send(m));
-  raw.send('["e","ping",null,7]');
+  ['not json', 'null', '{}', '[2]', '[2,', '[1,9]', '[5,"x",-1]', '[6]', '["boom"]', '["disconnect"]'].forEach((m) => raw.send(m));
+  raw.send('["ping",null,7]');
   const [reply] = await once(raw, 'message');
-  assert.equal(reply.data, '["a",7,"pong"]');
+  assert.equal(reply.data, '[1,7,"pong"]');
   assert.equal(disconnects, 0);
   const gone = once(events, 'gone');
   raw.close();
@@ -105,7 +105,7 @@ test('a client over the message rate limit is dropped', { timeout: 10000 }, asyn
   const raw = new WebSocket(`ws://127.0.0.1:${io.port}/?token=ok`);
   await once(raw, 'message');
   const closed = once(raw, 'close');
-  for (let i = 0; i < 1000; i++) raw.send('["e","none"]');
+  for (let i = 0; i < 1000; i++) raw.send('["none"]');
   await closed;
   assert.equal(await (await client()).request('ping'), 'pong');
 });

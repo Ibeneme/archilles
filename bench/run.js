@@ -45,8 +45,8 @@ async function measure(kind, burst) {
     const ws = new WebSocket(`ws://127.0.0.1:${port}${kind === 'oxiwire' ? '/' : '/socket.io/?EIO=4&transport=websocket'}`);
     ws.onclose = () => { reject(new Error('client dropped')); if (target !== Infinity) throw new Error('client dropped mid-run'); };
     ws.onmessage = ({ data }) => {
-      if (data.startsWith('["e"') || data.startsWith('42')) { if (++got === target) done(); }
-      else if (data.startsWith('["hello"') || data.startsWith('40')) resolve(ws);
+      if (data.startsWith('["m"') || data.startsWith('42')) { if (++got === target) done(); }
+      else if (data.startsWith('[0,') || data.startsWith('40')) resolve(ws);
       else if (data.startsWith('0')) ws.send('40');
       else if (data === '2') ws.send('3');
     };

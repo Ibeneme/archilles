@@ -1,73 +1,180 @@
 const { existsSync } = require('node:fs');
 const { join } = require('node:path');
+const { randomUUID } = require('node:crypto');
 
 // A local build wins over the prebuilt add-on shipped in releases.
 const local = join(__dirname, 'oxiwire.node');
 const native = require(existsSync(local) ? local : `./prebuilds/${process.platform}-${process.arch}.node`);
 
-async function createServer({ port = 3000, host = '0.0.0.0', maxMessagesPerSecond = 100, authorize = () => ({}) } = {}) {
+const PAGE = 100; // saved messages sent per request
+const log = (what) => (e) => console.error(`[oxiwire] ${what}:`, e);
+const isStream = (s) => typeof s === 'string' && s.length > 0 && s.length <= 200;
+
+async function createServer({
+  port = 3000, host = '0.0.0.0', authorize = () => ({}),
+  maxMessagesPerSecond = 100, maxMessageBytes = 64 * 1024, maxQueue = 256, recoverMs = 0,
+  adapter, store, authorizeStream = () => false,
+} = {}) {
+  const { encode, decode, event } = await import('./client/codec.js');
+  const node = randomUUID();
   const sockets = new Map();
-  let onConnection = () => {};
+  const namespaces = new Map();
   let server;
 
+  const toWire = (raw) => (typeof raw === 'string' ? raw : { b: Buffer.from(raw).toString('base64') });
+  const fromWire = (w) => (typeof w === 'string' ? w : Buffer.from(w.b, 'base64'));
+  const bytes = (raw) => (typeof raw === 'string' ? raw : Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength));
+  const share = (...message) => {
+    if (adapter) Promise.resolve().then(() => adapter.publish(JSON.stringify([node, ...message]))).catch(log('adapter publish failed'));
+  };
+  const send = (id, raw) => server.send(id, bytes(raw));
+  function publish(room, raw, except) {
+    server.publish(room, bytes(raw), except);
+    share('room', room, toWire(raw), except);
+  }
+  function fromOtherServer(text) {
+    try {
+      const [from, kind, ...rest] = JSON.parse(text);
+      if (from === node) return;
+      if (kind === 'room') server.publish(rest[0], fromWire(rest[1]), rest[2] ?? undefined);
+      else if (kind === 'signal') server.signal(rest[0], rest[1], rest[2], JSON.stringify(rest[3]));
+    } catch (e) { log('bad message from adapter')(e); }
+  }
+
+  // Rooms are kept apart per namespace. Stream rooms have no leading slash, so they cannot collide.
+  function namespace(path) {
+    if (!path.startsWith('/')) throw new Error('namespace must start with /');
+    if (!namespaces.has(path)) {
+      const room = (name) => `${path}\0${name}`;
+      const ns = {
+        room, onConnection: () => {}, checks: [],
+        api: {
+          on: (_, fn) => { ns.onConnection = fn; },
+          use: (fn) => { ns.checks.push(fn); },
+          to: (name) => ({ emit: (ev, data) => publish(room(name), event(ev, data)) }),
+        },
+      };
+      namespaces.set(path, ns);
+    }
+    return namespaces.get(path);
+  }
+
   async function open(id, path) {
+    const handlers = new Map();
+    const acks = new Map();
+    let nextAck = 1;
     const socket = {
-      id, handlers: new Map(), pending: [], ready: false,
-      on: (name, fn) => socket.handlers.set(name, fn),
-      emit: (name, data) => server.send(id, JSON.stringify(['e', name, data])),
-      join: (room) => server.join(id, room),
-      leave: (room) => server.leave(id, room),
-      to: (room) => ({ emit: (name, data) => server.publish(room, JSON.stringify(['e', name, data]), id) }),
+      id,
+      on: (name, fn) => { handlers.set(name, [...(handlers.get(name) ?? []), fn]); },
+      off: (name, fn) => { handlers.set(name, (handlers.get(name) ?? []).filter((f) => f !== fn)); },
+      emit: (name, data) => send(id, event(name, data)),
+      request: (name, data, ms = 5000) => new Promise((resolve, reject) => {
+        if (!sockets.has(id)) throw new Error('disconnected');
+        const ackId = nextAck++;
+        const raw = event(name, data, ackId);
+        const done = (fn) => (v) => { clearTimeout(timer); acks.delete(ackId); fn(v); };
+        const timer = setTimeout(() => done(reject)(new Error('timeout')), ms);
+        acks.set(ackId, { resolve: done(resolve), reject: done(reject) });
+        send(id, raw);
+      }),
       disconnect: () => server.disconnect(id),
     };
-    sockets.set(id, socket);
+    const state = { socket, handlers, acks, pending: [], ready: false };
+    sockets.set(id, state);
     try {
-      const user = await authorize(new URL(path, 'http://x'));
+      socket.url = new URL(path, 'http://x');
+      const ns = namespaces.get(socket.url.pathname) ?? namespace('/');
+      socket.join = (room) => server.join(id, ns.room(room));
+      socket.leave = (room) => server.leave(id, ns.room(room));
+      socket.to = (room) => ({ emit: (name, data) => publish(ns.room(room), event(name, data), id) });
+      socket.user = await authorize(socket.url);
+      let allowed = Boolean(socket.user);
+      for (const check of ns.checks) allowed = allowed && (await check(socket)) !== false;
       if (!sockets.has(id)) return; // left while we were checking
-      if (!user) return server.disconnect(id);
-      socket.user = user;
-      onConnection(socket);
+      if (!allowed) {
+        server.send(id, '[4]');
+        return server.disconnect(id);
+      }
+      server.hello(id);
+      state.ready = true;
+      ns.onConnection(socket);
     } catch (e) {
-      console.error('[oxiwire] authorize or connection handler error:', e);
+      log('authorize, middleware or connection handler error')(e);
       return server.disconnect(id);
     }
-    socket.ready = true;
-    server.send(id, JSON.stringify(['hello', id]));
-    socket.pending.splice(0).forEach((text) => receive(socket, text));
+    state.pending.splice(0).forEach((raw) => receive(state, raw));
   }
 
-  async function receive(socket, text) {
+  async function receive(state, raw) {
+    const { socket, handlers, acks } = state;
     try {
-      const [type, name, data, ackId] = JSON.parse(text);
-      if (type !== 'e' || name === 'disconnect') return; // clients may not fake a disconnect
-      const reply = ackId === undefined ? () => {}
-        : (value) => server.send(socket.id, JSON.stringify(['a', ackId, value]));
-      await socket.handlers.get(name)?.(data, reply);
-    } catch (e) {
-      console.error('[oxiwire] bad message or handler error:', e.message);
+      const msg = decode(raw);
+      const [type, a, b, c] = msg;
+      if (type === 1) return void acks.get(a)?.resolve(b);
+      if (type === 5) return await sendSaved(socket, a, b);
+      if (type === 6) return await save(socket, a, b, c);
+      if (type === 7) return void (isStream(a) && server.leave(socket.id, `stream\0${a}`));
+      if (typeof type !== 'string' || type === 'disconnect') return; // clients may not fake a disconnect
+      let replied = b === undefined;
+      const reply = (value) => {
+        if (replied) return;
+        replied = true;
+        send(socket.id, encode([1, b, value]));
+      };
+      for (const fn of handlers.get(type) ?? []) await fn(a, reply);
+    } catch (e) { log('bad message or handler error')(e.message); }
+  }
+
+  // Client asks for saved messages after number `after`.
+  async function sendSaved(socket, stream, after) {
+    if (!isStream(stream) || !Number.isSafeInteger(after) || after < 0) return;
+    if (!store || !(await authorizeStream(socket, stream, 'read'))) return send(socket.id, JSON.stringify([5, stream, null]));
+    server.join(socket.id, `stream\0${stream}`); // join first, so nothing falls between history and live
+    const rows = await store.read(stream, after, PAGE);
+    send(socket.id, JSON.stringify([5, stream, after, rows, rows.length === PAGE]));
+  }
+  async function save(socket, stream, id, data) {
+    if (!isStream(stream) || typeof id !== 'string' || !id || id.length > 100) return;
+    const ok = store && (await authorizeStream(socket, stream, 'write'));
+    send(socket.id, JSON.stringify([6, id, ok ? await append(stream, data, id) : null]));
+  }
+  // Repeating an id returns the first number again, so retries never store twice.
+  async function append(stream, data, id = randomUUID()) {
+    if (!store) throw new Error('createServer needs a store to save messages');
+    if (!isStream(stream)) throw new TypeError('stream must be a string of 1 to 200 characters');
+    const seq = await store.append(stream, id, data ?? null);
+    publish(`stream\0${stream}`, JSON.stringify([5, stream, seq - 1, [[seq, data ?? null]], false]));
+    return seq;
+  }
+
+  async function closed({ socket, handlers, acks }) {
+    for (const ack of [...acks.values()]) ack.reject(new Error('disconnected'));
+    for (const fn of handlers.get('disconnect') ?? []) {
+      try { await fn(); } catch (e) { log(`disconnect handler error (${socket.id})`)(e); }
     }
   }
 
-  async function closed(socket) {
-    try { await socket.handlers.get('disconnect')?.(); } catch (e) { console.error('[oxiwire] disconnect handler error:', e); }
-  }
-
-  server = await native.listen(host, port, maxMessagesPerSecond, ({ kind, id, data }) => {
+  const options = { host, port, maxPerSecond: maxMessagesPerSecond, maxMessage: maxMessageBytes, maxQueue, recoverMs };
+  namespace('/');
+  server = await native.listen(options, ({ kind, id, data, bin }) => {
     if (kind === 'open') return void open(id, data);
-    const socket = sockets.get(id);
-    if (!socket) return;
+    if (kind === 'signal') return share('signal', ...JSON.parse(data));
+    const state = sockets.get(id);
+    if (!state) return;
     if (kind === 'close') {
       sockets.delete(id);
-      if (socket.ready) closed(socket);
-    } else if (socket.ready) receive(socket, data);
-    else if (socket.pending.length < 32) socket.pending.push(data);
+      if (state.ready) closed(state);
+    } else if (state.ready) receive(state, bin ?? data);
+    else if (state.pending.length < 32) state.pending.push(bin ?? data);
   });
+  try { await adapter?.subscribe(fromOtherServer); } catch (e) { server.close(); throw e; }
 
   return {
     port: server.port,
-    on: (_, fn) => { onConnection = fn; },
-    to: (room) => ({ emit: (name, data) => server.publish(room, JSON.stringify(['e', name, data])) }),
-    close: () => server.close(),
+    ...namespace('/').api,
+    of: (path) => namespace(path).api,
+    append,
+    close: () => { server.close(); adapter?.close?.(); },
   };
 }
 module.exports = { createServer };
