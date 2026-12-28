@@ -6,5 +6,5 @@ Gem::Specification.new do |s|
   s.homepage = "https://github.com/Ibeneme/archilles"
   s.license = "MIT"
   s.required_ruby_version = ">= 3.1"
-  s.files = ["lib/archilles.rb"]
+  s.files = ["lib/archilles.rb", "README.md"]
 end

@@ -1,0 +1,34 @@
+# Publishes the Python or Ruby client. Signs in with the registry's trusted publishing, so there are no tokens to store.
+name: Publish client
+on:
+  workflow_dispatch:
+    inputs:
+      registry:
+        type: choice
+        options: [pypi, rubygems]
+        required: true
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  pypi:
+    if: inputs.registry == 'pypi'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - run: python3 -m venv .venv && .venv/bin/pip install build && .venv/bin/python -m build clients/python
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with: { packages-dir: clients/python/dist }
+
+  rubygems:
+    if: inputs.registry == 'rubygems'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: rubygems/configure-rubygems-credentials@v2.2.0
+      - run: gem build archilles.gemspec && gem push archilles-*.gem
+        working-directory: clients/ruby

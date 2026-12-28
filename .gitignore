@@ -8,3 +8,6 @@ prebuilds/
 .build/
 __pycache__/
 *.egg-info/
+dist/
+*.gem
+build/
