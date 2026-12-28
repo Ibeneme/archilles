@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Oxiwire chat</title>
+<style>
+  body { font: 16px system-ui; max-width: 40rem; margin: 2rem auto; padding: 0 1rem; }
+  #log { min-height: 12rem; padding: 0; list-style: none; }
+  form { display: flex; gap: .5rem; align-items: center; }
+  input { flex: 1; font: inherit; padding: .4rem; }
+  button { font: inherit; padding: .4rem .8rem; }
+</style>
+<h1>Oxiwire chat</h1>
+<p id="status" role="status">Connecting…</p>
+<ul id="log" aria-live="polite"></ul>
+<form id="form">
+  <label for="text">Message</label>
+  <input id="text" autocomplete="off" maxlength="500">
+  <button>Send</button>
+  <button type="button" id="wave">Wave directly (WebRTC)</button>
+</form>
+<script type="module">
+  import { connect } from '/client/index.js';
+  import { createPeer } from '/client/webrtc.js';
+
+  const $ = (id) => document.getElementById(id);
+  const name = 'guest-' + Math.random().toString(36).slice(2, 6);
+  const peers = new Map(); // id -> { peer, channel }
+  const log = (text) => { const li = document.createElement('li'); li.textContent = text; $('log').append(li); };
+
+  const socket = connect(`ws://127.0.0.1:3001/?name=${name}`);
+
+  function add([id, peerName], polite) {
+    const peer = createPeer(socket, id, { polite });
+    const channel = peer.fast();
+    channel.onopen = () => log(`Direct link to ${peerName} is open`);
+    channel.onmessage = () => log(`${peerName} waved directly`);
+    peers.set(id, { peer, channel });
+  }
+  function remove(id) { peers.get(id)?.peer.close(); peers.delete(id); }
+
+  socket.on('connect', async () => {
+    $('status').textContent = `Online as ${name}`;
+    (await socket.request('join')).forEach((p) => add(p, true));
+  });
+  socket.on('disconnect', () => { $('status').textContent = 'Offline, reconnecting…'; [...peers.keys()].forEach(remove); });
+  socket.on('peer-joined', (p) => { log(`${p[1]} joined`); add(p, false); });
+  socket.on('peer-left', remove);
+  socket.on('chat', (m) => log(`${m.name}: ${m.text}`));
+
+  $('form').onsubmit = (e) => {
+    e.preventDefault();
+    if ($('text').value && socket.emit('chat', $('text').value)) $('text').value = '';
+  };
+  $('wave').onclick = () => {
+    const open = [...peers.values()].filter((p) => p.channel.readyState === 'open');
+    open.forEach((p) => p.channel.send('wave'));
+    log(open.length ? `You waved to ${open.length}` : 'No direct links yet');
+  };
+</script>
+</html>

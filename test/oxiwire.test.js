@@ -99,3 +99,13 @@ test('client reconnects after the server drops it', { timeout: 10000 }, async (t
   assert.notEqual(await back, first);
   assert.equal(await a.request('ping'), 'pong');
 });
+
+test('a client over the message rate limit is dropped', { timeout: 10000 }, async (t) => {
+  const { io, client } = await setup(t);
+  const raw = new WebSocket(`ws://127.0.0.1:${io.port}/?token=ok`);
+  await once(raw, 'message');
+  const closed = once(raw, 'close');
+  for (let i = 0; i < 1000; i++) raw.send('["e","none"]');
+  await closed;
+  assert.equal(await (await client()).request('ping'), 'pong');
+});

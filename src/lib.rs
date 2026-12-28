@@ -5,7 +5,10 @@ use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi_derive::napi;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::{protocol::WebSocketConfig, Message, Utf8Bytes};
@@ -84,7 +87,7 @@ impl Hub {
     }
 }
 
-async fn client(hub: Arc<Hub>, emit: Arc<Emit>, stream: TcpStream) {
+async fn client(hub: Arc<Hub>, emit: Arc<Emit>, stream: TcpStream, max_per_second: u32) {
     let _ = stream.set_nodelay(true);
     let mut path = String::new();
     let config = WebSocketConfig::default()
@@ -134,7 +137,15 @@ async fn client(hub: Arc<Hub>, emit: Arc<Emit>, stream: TcpStream) {
         }
     };
     let reader = async {
+        let (mut window, mut count) = (Instant::now(), 0);
         while let Ok(Some(Ok(msg))) = tokio::time::timeout(DEAD_AFTER, source.next()).await {
+            if window.elapsed() >= Duration::from_secs(1) {
+                (window, count) = (Instant::now(), 0);
+            }
+            count += 1;
+            if count > max_per_second {
+                break;
+            }
             match msg {
                 Message::Text(t) => {
                     if !hub.relay_signal(&id, &t) {
@@ -167,7 +178,7 @@ pub struct Server {
 }
 
 #[napi]
-pub async fn listen(host: String, port: u16, on_event: Emit) -> Result<Server> {
+pub async fn listen(host: String, port: u16, max_per_second: u32, on_event: Emit) -> Result<Server> {
     let listener = TcpListener::bind((host.as_str(), port))
         .await
         .map_err(|e| Error::from_reason(e.to_string()))?;
@@ -179,7 +190,7 @@ pub async fn listen(host: String, port: u16, on_event: Emit) -> Result<Server> {
         loop {
             match listener.accept().await {
                 Ok((stream, _)) => {
-                    tokio::spawn(client(shared.clone(), emit.clone(), stream));
+                    tokio::spawn(client(shared.clone(), emit.clone(), stream, max_per_second));
                 }
                 Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
             }

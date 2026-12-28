@@ -1,6 +1,11 @@
-const native = require('./oxiwire.node');
+const { existsSync } = require('node:fs');
+const { join } = require('node:path');
 
-async function createServer({ port = 3000, host = '0.0.0.0', authorize = () => ({}) } = {}) {
+// A local build wins over the prebuilt add-on shipped in releases.
+const local = join(__dirname, 'oxiwire.node');
+const native = require(existsSync(local) ? local : `./prebuilds/${process.platform}-${process.arch}.node`);
+
+async function createServer({ port = 3000, host = '0.0.0.0', maxMessagesPerSecond = 100, authorize = () => ({}) } = {}) {
   const sockets = new Map();
   let onConnection = () => {};
   let server;
@@ -47,7 +52,7 @@ async function createServer({ port = 3000, host = '0.0.0.0', authorize = () => (
     try { await socket.handlers.get('disconnect')?.(); } catch (e) { console.error('[oxiwire] disconnect handler error:', e); }
   }
 
-  server = await native.listen(host, port, ({ kind, id, data }) => {
+  server = await native.listen(host, port, maxMessagesPerSecond, ({ kind, id, data }) => {
     if (kind === 'open') return void open(id, data);
     const socket = sockets.get(id);
     if (!socket) return;

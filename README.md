@@ -2,6 +2,25 @@
 
 A small real-time library. Rust handles sockets, rooms, broadcasts and WebRTC signaling; you write your app in JavaScript. Not wire-compatible with Socket.IO.
 
+## Install
+
+```bash
+npm install https://github.com/Ibeneme/oxiwire/releases/download/v0.1.0/oxiwire-0.1.0.tgz
+```
+
+The release includes prebuilt add-ons for macOS (arm64, x64), Linux with glibc (arm64, x64) and Windows (x64). On anything else, such as Alpine, build from source. Needs Node 22 or newer.
+
+## Try the demo
+
+Chat plus a direct WebRTC message between two tabs:
+
+```bash
+npm run build
+npm run example
+```
+
+Open http://127.0.0.1:8080 in two tabs.
+
 ## Build and test
 
 Needs Rust 1.85 or newer and Node 22 or newer.
@@ -28,7 +47,7 @@ const { createServer } = require('oxiwire');
       socket.to(room).emit('peer-joined', socket.id);
       reply('ok');
     });
-    // check that this user is in the room before broadcasting
+    // check that this user is in the room before broadcasting; see examples/chat
     socket.on('chat', ({ room, text }) => io.to(room).emit('chat', { from: socket.id, text }));
   });
 })();
@@ -56,17 +75,40 @@ const channel = peer.fast(); // both sides must call this
 ```
 
 - Both people must share a room, or the server drops their signals.
-- Both sides must call `createPeer` before the first signal arrives. Have them agree they are ready through your server first.
+- Signals that arrive before `createPeer` is called are lost. [examples/chat](examples/chat) shows an order that works: reply to the newcomer with the people present, then announce the newcomer.
 - Production calls need your own TURN server. Large group calls need a media server.
 - Expo Go has no WebRTC; use a development build with `react-native-webrtc`.
-
-The WebRTC helper has not been tested against a real `RTCPeerConnection`.
 
 ## Before production
 
 - Put it behind a proxy such as Caddy or Nginx so clients use `wss://`.
-- Add rate limits and room permission checks. Client messages can pile up in memory if JavaScript falls behind.
+- Add room permission checks: any connected client can send any event with any data.
+- A client sending more than `maxMessagesPerSecond` (default 100) is disconnected. Limit connections per IP at your proxy.
 - One process only: several servers need something like Redis between them.
 - No HTTP long-polling fallback and no binary messages.
 - A client with more than 256 waiting messages is disconnected. Messages over 64 KB are refused.
-- Build the add-on on each operating system you ship to.
+
+## Benchmark
+
+`bench/run.js` compares Oxiwire with Socket.IO on your own machine:
+
+```bash
+npm run build
+npm install --prefix bench
+node bench/run.js
+```
+
+Apple M1, Node 22, Socket.IO 4.8.4, 200 local clients, 100-character messages, median of 3 runs of 2,000 broadcasts:
+
+| Sending pattern | Oxiwire | Socket.IO |
+|---|---|---|
+| Bursts of 50 broadcasts, messages per second | 996,000 | 362,000 |
+| Bursts of 50, server CPU time | 1,024 ms | 1,096 ms |
+| One broadcast at a time, messages per second | 137,000 | 221,000 |
+| One at a time, server CPU time | 5,636 ms | 1,222 ms |
+
+Oxiwire is faster for bursts. Socket.IO is faster and uses much less CPU for single, spaced-out broadcasts. Measure your own traffic before you switch.
+
+## License
+
+MIT

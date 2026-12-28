@@ -1,0 +1,71 @@
+name: CI
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, target: linux-x64 }
+          - { os: ubuntu-22.04-arm, target: linux-arm64 }
+          - { os: macos-latest, target: darwin-arm64 }
+          - { os: macos-15-intel, target: darwin-x64 }
+          - { os: windows-latest, target: win32-x64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: { node-version: 22 }
+      - run: cargo build --release --locked
+      - run: node scripts/copy.js
+      - run: npm test
+      - run: node -e "fs.renameSync('oxiwire.node', process.platform + '-' + process.arch + '.node')"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: prebuild-${{ matrix.target }}
+          path: ${{ matrix.target }}.node
+          if-no-files-found: error
+
+  package:
+    needs: build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: { node-version: 22 }
+      - uses: actions/download-artifact@v8
+        with: { pattern: prebuild-*, path: prebuilds, merge-multiple: true }
+      - run: npm test # uses the prebuilt add-on
+      - run: npm pack
+      - name: Check that the package installs and loads
+        run: |
+          tgz="$PWD/$(ls oxiwire-*.tgz)"
+          mkdir "$RUNNER_TEMP/app" && cd "$RUNNER_TEMP/app" && npm init -y && npm install "$tgz"
+          node -e "require('oxiwire').createServer({ port: 0 }).then((io) => { console.log('port', io.port); io.close(); })"
+          node --input-type=module -e "import 'oxiwire/client'; import 'oxiwire/webrtc';"
+      - uses: actions/upload-artifact@v7
+        with: { name: package, path: oxiwire-*.tgz, if-no-files-found: error }
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: package
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with: { name: package }
+      - run: gh release create "$GITHUB_REF_NAME" oxiwire-*.tgz --repo "$GITHUB_REPOSITORY" --title "Oxiwire $GITHUB_REF_NAME" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
