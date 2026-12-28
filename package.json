@@ -1,27 +1,34 @@
 {
   "name": "archilles",
-  "version": "0.1.0",
-  "description": "Small real-time library: Rust sockets, rooms and WebRTC signaling with a JavaScript API",
+  "version": "0.2.0",
+  "description": "Real-time library: Rust sockets, rooms, saved messages and WebRTC signaling over plain WebSocket, with a JavaScript API",
   "license": "MIT",
   "main": "index.js",
   "exports": {
     ".": "./index.js",
     "./client": "./client/index.js",
-    "./webrtc": "./client/webrtc.js"
+    "./webrtc": "./client/webrtc.js",
+    "./mesh": "./adapter/mesh.js",
+    "./redis-adapter": "./adapter/redis.js",
+    "./redis-store": "./store/redis.js",
+    "./sqlite-store": "./store/sqlite.js"
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=22.13"
   },
   "scripts": {
     "build": "cargo build --release && node scripts/copy.js",
-    "test": "node --test",
+    "test": "node --test \"test/*.test.js\"",
     "example": "node examples/chat/server.js"
   },
   "files": [
     "index.js",
     "index.d.ts",
     "client",
-    "prebuilds"
+    "adapter",
+    "store",
+    "prebuilds",
+    "PROTOCOL.md"
   ],
   "types": "index.d.ts",
   "repository": {
@@ -35,5 +42,8 @@
     "signaling",
     "rust",
     "rooms"
-  ]
+  ],
+  "devDependencies": {
+    "redis": "^5"
+  }
 }

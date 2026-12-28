@@ -2,8 +2,12 @@ name: CI
 on:
   push:
     branches: [main]
-    tags: ['v*']
+    tags: ['v[0-9]*']
   pull_request:
+
+concurrency:
+  group: ${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -28,6 +32,7 @@ jobs:
       - run: cargo build --release --locked
       - run: node scripts/copy.js
       - run: npm test
+        timeout-minutes: 5
       - run: node -e "fs.renameSync('archilles.node', process.platform + '-' + process.arch + '.node')"
       - uses: actions/upload-artifact@v7
         with:
@@ -35,8 +40,44 @@ jobs:
           path: ${{ matrix.target }}.node
           if-no-files-found: error
 
+  clients:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      redis:
+        image: redis:7
+        ports: ['6379:6379']
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: { node-version: 22 }
+      - run: cargo build --release --locked && node scripts/copy.js && npm ci
+      - run: python3 -m venv .venv && .venv/bin/pip install ./clients/python
+      - run: go vet ./... && go build -race -o "$RUNNER_TEMP/conformance" ./internal/conformance
+        working-directory: clients/go
+      - run: composer validate --strict
+      - name: Test every client against a real server
+        run: |
+          export ARCHILLES_CLIENTS="{\"python\":[\".venv/bin/python\",\"test/clients/conformance.py\"],\"python poll\":[\".venv/bin/python\",\"test/clients/conformance.py\",\"poll\"],\"ruby\":[\"ruby\",\"test/clients/conformance.rb\"],\"php\":[\"php\",\"test/clients/conformance.php\"],\"go ws\":[\"$RUNNER_TEMP/conformance\",\"ws\"],\"go poll\":[\"$RUNNER_TEMP/conformance\",\"poll\"]}"
+          npm test
+        env:
+          REDIS_URL: redis://127.0.0.1:6379
+
+  swift:
+    runs-on: macos-15-intel # Apple Silicon machines are often unavailable
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: { node-version: 22 }
+      - run: cargo build --release --locked && node scripts/copy.js
+      - run: swift build --product conformance
+      - run: npm test
+        env:
+          ARCHILLES_CLIENTS: '{"swift":[".build/debug/conformance"]}'
+
   package:
-    needs: build
+    needs: [build, clients, swift]
     runs-on: ubuntu-22.04
     timeout-minutes: 10
     steps:
@@ -52,7 +93,7 @@ jobs:
           tgz="$PWD/$(ls archilles-*.tgz)"
           mkdir "$RUNNER_TEMP/app" && cd "$RUNNER_TEMP/app" && npm init -y && npm install "$tgz"
           node -e "require('archilles').createServer({ port: 0 }).then((io) => { console.log('port', io.port); io.close(); })"
-          node --input-type=module -e "import 'archilles/client'; import 'archilles/webrtc';"
+          node --input-type=module -e "import 'archilles/client'; import 'archilles/webrtc'; import 'archilles/mesh'; import 'archilles/redis-adapter'; import 'archilles/redis-store'; import 'archilles/sqlite-store';"
       - uses: actions/upload-artifact@v7
         with: { name: package, path: archilles-*.tgz, if-no-files-found: error }
 
