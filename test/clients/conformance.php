@@ -2,9 +2,9 @@
 
 require __DIR__ . '/../../clients/php/src/Client.php';
 
-use Oxiwire\Bytes;
-use Oxiwire\Client;
-use Oxiwire\OxiwireException;
+use Archilles\Bytes;
+use Archilles\Client;
+use Archilles\ArchillesException;
 
 error_reporting(E_ALL);
 set_error_handler(fn ($no, $text, $file, $line) => throw new ErrorException($text, 0, $no, $file, $line));
@@ -36,7 +36,7 @@ $c->on('m', function ($d) use (&$live, $c) {
 $first = $c->id;
 try {
     $c->emit('cut');
-} catch (OxiwireException) {
+} catch (ArchillesException) {
     // The connection may die before the answer.
 }
 $c->listen();

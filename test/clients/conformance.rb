@@ -1,8 +1,8 @@
-require_relative "../../clients/ruby/lib/oxiwire"
+require_relative "../../clients/ruby/lib/archilles"
 
 def check(what, got, want) = got == want || abort("FAILED #{what}: #{got.inspect}")
 
-Oxiwire.open(ARGV[0]) do |c|
+Archilles.open(ARGV[0]) do |c|
   c.on("question") { |d| d + 1 }
   check "json echo", c.request("echo", { "a" => ["é", nil] }), { "a" => ["é", nil] }
   bytes = (0..255).to_a.pack("C*")
@@ -16,7 +16,7 @@ Oxiwire.open(ARGV[0]) do |c|
   first = c.id
   begin
     c.emit("cut")
-  rescue Oxiwire::Error
+  rescue Archilles::Error
     nil # the connection may die before the answer
   end
   c.listen

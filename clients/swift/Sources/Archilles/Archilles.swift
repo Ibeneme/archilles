@@ -1,10 +1,10 @@
 import Foundation
 
-public enum OxiwireError: Error { case offline, timeout, refused, closed }
+public enum ArchillesError: Error { case offline, timeout, refused, closed }
 
-/// Client for Oxiwire servers. See PROTOCOL.md. Connects and reconnects on its own.
+/// Client for Archilles servers. See PROTOCOL.md. Connects and reconnects on its own.
 /// Data is what JSONSerialization accepts, or `Data` for bytes. Handlers run on the main queue.
-public final class Oxiwire: @unchecked Sendable {
+public final class Archilles: @unchecked Sendable {
     public typealias Reply = (Any?) -> Void
 
     private final class Stream {
@@ -15,7 +15,7 @@ public final class Oxiwire: @unchecked Sendable {
     private struct Unsaved { let raw: URLSessionWebSocketTask.Message; var sent: Date; let done: (Result<Int, Error>) -> Void }
 
     // Everything below is only touched on `q`.
-    private let q = DispatchQueue(label: "oxiwire")
+    private let q = DispatchQueue(label: "archilles")
     private let url: URL, queue: Int
     private var handlers: [String: [(Any, @escaping Reply) -> Void]] = [:]
     private var acks: [Int: (Result<Any, Error>) -> Void] = [:]
@@ -52,8 +52,8 @@ public final class Oxiwire: @unchecked Sendable {
                 let ack = self.nextAck
                 self.nextAck += 1
                 self.acks[ack] = { self.acks[ack] = nil; done.resume(with: $0) }
-                if !self.send(Self.encode([name, data ?? NSNull(), ack])) { self.acks[ack]?(.failure(OxiwireError.offline)) }
-                self.q.asyncAfter(deadline: .now() + timeout) { self.acks[ack]?(.failure(OxiwireError.timeout)) }
+                if !self.send(Self.encode([name, data ?? NSNull(), ack])) { self.acks[ack]?(.failure(ArchillesError.offline)) }
+                self.q.asyncAfter(deadline: .now() + timeout) { self.acks[ack]?(.failure(ArchillesError.timeout)) }
             }
         }
     }
@@ -76,7 +76,7 @@ public final class Oxiwire: @unchecked Sendable {
     @discardableResult public func publish(_ stream: String, _ data: Any, id: String = UUID().uuidString) async throws -> Int {
         try await withCheckedThrowingContinuation { done in
             q.async {
-                if self.stopped { return done.resume(throwing: OxiwireError.closed) }
+                if self.stopped { return done.resume(throwing: ArchillesError.closed) }
                 self.outbox[id] = Unsaved(raw: Self.encode([6, stream, id, data]), sent: .distantPast) { done.resume(with: $0) }
                 self.order.append(id)
                 self.pump()
@@ -88,7 +88,7 @@ public final class Oxiwire: @unchecked Sendable {
         q.async {
             self.stopped = true
             self.task?.cancel(with: .normalClosure, reason: nil)
-            for item in self.outbox.values { item.done(.failure(OxiwireError.closed)) }
+            for item in self.outbox.values { item.done(.failure(ArchillesError.closed)) }
             self.outbox = [:]
         }
     }
@@ -200,7 +200,7 @@ public final class Oxiwire: @unchecked Sendable {
         case 6:
             guard let id = msg[1] as? String, let item = outbox.removeValue(forKey: id) else { return }
             order.removeAll { $0 == id }
-            if let seq = msg[2] as? Int { item.done(.success(seq)) } else { item.done(.failure(OxiwireError.refused)) }
+            if let seq = msg[2] as? Int { item.done(.success(seq)) } else { item.done(.failure(ArchillesError.refused)) }
         default: break
         }
     }

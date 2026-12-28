@@ -2,11 +2,11 @@
 import PackageDescription
 
 let package = Package(
-    name: "Oxiwire",
+    name: "Archilles",
     platforms: [.iOS(.v15), .macOS(.v12)],
-    products: [.library(name: "Oxiwire", targets: ["Oxiwire"])],
+    products: [.library(name: "Archilles", targets: ["Archilles"])],
     targets: [
-        .target(name: "Oxiwire", path: "clients/swift/Sources/Oxiwire"),
-        .executableTarget(name: "conformance", dependencies: ["Oxiwire"], path: "clients/swift/Conformance"),
+        .target(name: "Archilles", path: "clients/swift/Sources/Archilles"),
+        .executableTarget(name: "conformance", dependencies: ["Archilles"], path: "clients/swift/Conformance"),
     ]
 )

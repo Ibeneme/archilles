@@ -1,6 +1,6 @@
-// Package oxiwire is a client for Oxiwire servers: realtime rooms with
+// Package archilles is a client for Archilles servers: realtime rooms with
 // reconnect, recovery, saved messages and an HTTP fallback.
-package oxiwire
+package archilles
 
 import (
 	"context"
@@ -18,9 +18,9 @@ import (
 )
 
 var (
-	ErrOffline = errors.New("oxiwire: offline and the queue is full")
-	ErrRefused = errors.New("oxiwire: refused by the server")
-	ErrClosed  = errors.New("oxiwire: client closed")
+	ErrOffline = errors.New("archilles: offline and the queue is full")
+	ErrRefused = errors.New("archilles: refused by the server")
+	ErrClosed  = errors.New("archilles: client closed")
 )
 
 const (
@@ -39,7 +39,7 @@ type Data struct {
 // Decode unmarshals JSON data into v.
 func (d Data) Decode(v any) error {
 	if d.Bytes != nil {
-		return errors.New("oxiwire: data is binary")
+		return errors.New("archilles: data is binary")
 	}
 	return json.Unmarshal(d.JSON, v)
 }
@@ -186,7 +186,7 @@ func (c *Client) Subscribe(name string, after int64, fn func(data Data, seq int6
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.streams[name] != nil {
-		return fmt.Errorf("oxiwire: already subscribed to %s", name)
+		return fmt.Errorf("archilles: already subscribed to %s", name)
 	}
 	c.streams[name] = &stream{last: after, seen: after, fn: fn}
 	if c.id != "" {
@@ -221,7 +221,7 @@ func (c *Client) PublishID(ctx context.Context, stream string, data any, id stri
 	c.mu.Lock()
 	if c.outbox[id] != nil {
 		c.mu.Unlock()
-		return 0, fmt.Errorf("oxiwire: %s is already being published", id)
+		return 0, fmt.Errorf("archilles: %s is already being published", id)
 	}
 	c.outbox[id] = m
 	c.order = append(c.order, id)
@@ -365,7 +365,7 @@ func (c *Client) connection(transport string) (greeted bool) {
 		}
 		msg, err := decode(raw)
 		if err != nil {
-			log.Print("oxiwire: ", err)
+			log.Print("archilles: ", err)
 			break
 		}
 		c.mu.Lock()
@@ -520,7 +520,7 @@ func (c *Client) receive(msg message) {
 				once.Do(func() {
 					raw, err := encode(1, ack, value)
 					if err != nil {
-						log.Print("oxiwire: reply: ", err)
+						log.Print("archilles: reply: ", err)
 						return
 					}
 					c.mu.Lock()

@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	oxiwire "github.com/Ibeneme/oxiwire/clients/go"
+	archilles "github.com/Ibeneme/archilles/clients/go"
 )
 
 func check(what string, got, want any) {
@@ -22,10 +22,10 @@ func check(what string, got, want any) {
 func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	must := func(d oxiwire.Data, err error) oxiwire.Data { check("error", err, nil); return d }
+	must := func(d archilles.Data, err error) archilles.Data { check("error", err, nil); return d }
 	transport := os.Args[1]
-	c := oxiwire.Connect(os.Args[2], &oxiwire.Options{Transports: []string{transport}})
-	c.On("question", func(d oxiwire.Data, reply func(any)) {
+	c := archilles.Connect(os.Args[2], &archilles.Options{Transports: []string{transport}})
+	c.On("question", func(d archilles.Data, reply func(any)) {
 		var n int
 		check("decode", d.Decode(&n), nil)
 		reply(n + 1)
@@ -44,7 +44,7 @@ func main() {
 	var mu sync.Mutex
 	var saved, want []int64
 	var live []string
-	check("subscribe", c.Subscribe("s", 0, func(d oxiwire.Data, seq int64) {
+	check("subscribe", c.Subscribe("s", 0, func(d archilles.Data, seq int64) {
 		check("saved data", string(d.JSON), fmt.Sprint(seq))
 		mu.Lock()
 		saved = append(saved, seq)
@@ -56,10 +56,10 @@ func main() {
 		check("publish", seq, i)
 		want = append(want, i)
 	}
-	c.On("m", func(d oxiwire.Data, _ func(any)) { mu.Lock(); live = append(live, string(d.JSON)); mu.Unlock() })
+	c.On("m", func(d archilles.Data, _ func(any)) { mu.Lock(); live = append(live, string(d.JSON)); mu.Unlock() })
 	if transport == "ws" {
 		back := make(chan struct{}, 1)
-		c.On("connect", func(oxiwire.Data, func(any)) { back <- struct{}{} })
+		c.On("connect", func(archilles.Data, func(any)) { back <- struct{}{} })
 		first := c.ID()
 		check("cut", c.Emit("cut", nil), nil)
 		<-back

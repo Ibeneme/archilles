@@ -3,11 +3,11 @@ const { join } = require('node:path');
 const { randomUUID } = require('node:crypto');
 
 // A local build wins over the prebuilt add-on shipped in releases.
-const local = join(__dirname, 'oxiwire.node');
+const local = join(__dirname, 'archilles.node');
 const native = require(existsSync(local) ? local : `./prebuilds/${process.platform}-${process.arch}.node`);
 
 const PAGE = 100; // saved messages sent per request
-const log = (what) => (e) => console.error(`[oxiwire] ${what}:`, e);
+const log = (what) => (e) => console.error(`[archilles] ${what}:`, e);
 const isStream = (s) => typeof s === 'string' && s.length > 0 && s.length <= 200;
 
 async function createServer({

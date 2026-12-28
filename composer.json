@@ -1,6 +1,6 @@
 {
-  "name": "ibeneme/oxiwire",
-  "description": "PHP client for Oxiwire realtime servers",
+  "name": "ibeneme/archilles",
+  "description": "PHP client for Archilles realtime servers",
   "type": "library",
   "license": "MIT",
   "require": { "php": ">=8.1", "ext-curl": "*", "ext-json": "*" },
