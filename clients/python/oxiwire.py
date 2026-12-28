@@ -1,9 +1,12 @@
 """Asyncio client for Oxiwire servers. See PROTOCOL.md."""
 import asyncio
+import base64
 import inspect
 import json
 import logging
 import random
+import urllib.error
+import urllib.request
 import uuid
 
 import websockets
@@ -31,13 +34,73 @@ def _decode(raw):
     return msg
 
 
+class _Poll:
+    """HTTP long-polling with the part of the websockets interface used below.
+
+    Each poll says how many messages have arrived, so the server sends lost ones again.
+    """
+
+    def __init__(self, url):
+        self._url = url.replace("ws", "http", 1)
+        self._token, self._received, self._inbox = None, 0, []
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_):
+        if self._token:
+            try:  # also ends a poll still waiting in its thread
+                await self._call(f"{self._token}.close", [], 2)
+            except OSError:
+                pass
+
+    async def _call(self, control, body=None, timeout=30):
+        url = f"{self._url}{'&' if '?' in self._url else '?'}_oxi={control}"
+        data = None if body is None else json.dumps(body).encode()
+
+        def fetch():
+            request = urllib.request.Request(url, data, {"Content-Type": "text/plain"})
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                return json.load(response)
+
+        return await asyncio.to_thread(fetch)
+
+    async def recv(self):
+        failures = 0
+        while not self._inbox:
+            try:
+                self._inbox = await self._call(f"{self._token}.{self._received}" if self._token else "poll")
+            except urllib.error.HTTPError:
+                raise  # the session is over
+            except OSError:
+                failures += 1
+                if not self._token or failures > 3:
+                    raise
+                await asyncio.sleep(1)
+                continue
+            failures = 0
+            self._received += len(self._inbox)
+            if not self._token:
+                if not self._inbox:
+                    raise OSError("no greeting")
+                self._token = json.loads(self._inbox[0])[2]
+        raw = self._inbox.pop(0)
+        return raw if isinstance(raw, str) else base64.b64decode(raw["b"])
+
+    async def send(self, raw):
+        await self._call(self._token, [raw if isinstance(raw, str) else {"b": base64.b64encode(raw).decode()}], 15)
+
+    async def close(self):
+        await self.__aexit__()
+
+
 class Oxiwire:
     """Create it inside a running event loop. It connects and reconnects on its own."""
 
-    def __init__(self, url, queue=64):
+    def __init__(self, url, queue=64, transports=("ws", "poll")):
         self.id = None
         self.recovered = False
-        self._url, self._queue = url, queue
+        self._url, self._queue, self._transports = url, queue, transports
         self._handlers, self._acks, self._streams, self._outbox = {}, {}, {}, {}
         self._waiting, self._next_ack, self._ws = [], 1, None
         self._token, self._received, self._limit = None, 0, 100
@@ -132,27 +195,38 @@ class Oxiwire:
         if ack_id is not None:
             self._send(_encode([1, ack_id, result]))
 
+    def _link(self, polling):
+        if polling:
+            return _Poll(self._url)
+        url = self._url
+        if self._token:
+            url += f"{'&' if '?' in url else '?'}_oxi={self._token}.{self._received}"
+        return websockets.connect(url, max_size=None, open_timeout=10)
+
     async def _run(self):
-        retry = 0
+        retry = pick = 0
         while True:
-            url = self._url
-            if self._token:
-                url += f"{'&' if '?' in url else '?'}_oxi={self._token}.{self._received}"
+            polling = self._transports[pick % len(self._transports)] == "poll"
+            pick += 1  # never got through: try the other way
             jobs = []
             try:
-                async with websockets.connect(url, max_size=None, open_timeout=10) as self._ws:
-                    async for raw in self._ws:
+                async with self._link(polling) as self._ws:
+                    raw = await asyncio.wait_for(self._ws.recv(), 10)
+                    while True:
                         msg = _decode(raw)
                         if msg[0] == 0:
-                            retry = 0
+                            retry = pick = 0
                             self._writes = asyncio.Queue()
                             self._hello(msg)
+                            if polling:
+                                self._token = None
                             jobs = [asyncio.create_task(job()) for job in (self._write, self._pump, self._resync)]
                         elif msg[0] == 4:
                             return self._fire("refused", None)
                         else:
                             self._received += 1
                             self._receive(msg)
+                        raw = await self._ws.recv()
             except (OSError, asyncio.TimeoutError, websockets.WebSocketException):
                 pass
             finally:
@@ -230,8 +304,8 @@ class Oxiwire:
         while True:
             try:
                 await self._ws.send(await self._writes.get())
-            except websockets.ConnectionClosed:
-                return
+            except (OSError, websockets.ConnectionClosed):
+                return await self._ws.close()  # makes _run reconnect
 
     async def _resync(self):
         while True:

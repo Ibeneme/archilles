@@ -7,7 +7,8 @@ from oxiwire import Oxiwire  # noqa: E402
 
 
 async def main():
-    c = Oxiwire(sys.argv[1])
+    polling = sys.argv[1] == "poll"
+    c = Oxiwire(sys.argv[-1], transports=("poll",) if polling else ("ws",))
     c.on("question", lambda d: d + 1)
     assert c.emit("echo", "queued before connecting")
     await c.connected()
@@ -17,6 +18,10 @@ async def main():
     saved = []
     c.subscribe("s", lambda d, seq: saved.append((d, seq)))
     assert await asyncio.gather(*(c.publish("s", i, id=str(i)) for i in range(1, 21))) == list(range(1, 21))
+    if polling:
+        await c.request("echo", 1)
+        assert saved == [(i, i) for i in range(1, 21)], saved
+        return await c.close()
     live, back = [], asyncio.Event()
     c.on("m", live.append)
     c.on("connect", back.set)

@@ -1,6 +1,6 @@
 use dashmap::{DashMap, DashSet};
 use data_encoding::BASE64;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::StreamExt;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Bytes, Incoming};
 use hyper::{header, Method, Request, Response, StatusCode};
@@ -11,14 +11,19 @@ use napi_derive::napi;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::convert::Infallible;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, Notify};
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
-use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};
+use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 
 const PING_EVERY: Duration = Duration::from_secs(20);
@@ -26,6 +31,7 @@ const DEAD_AFTER: Duration = Duration::from_secs(45);
 const POLL_WAIT: Duration = Duration::from_secs(20);
 const POLL_GRACE: Duration = Duration::from_secs(30); // allowed gap between two polls
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+const WRITE_CHUNK: usize = 64 * 1024;
 
 #[napi(object)]
 pub struct Event {
@@ -47,13 +53,71 @@ pub struct Options {
 
 type Emit = ThreadsafeFunction<Event, (), Event, Status, false>;
 
+const TEXT: u8 = 1;
+const BINARY: u8 = 2;
+const CLOSE: u8 = 8;
+const PING: u8 = 9;
+const PONG: u8 = 10;
+
+// A WebSocket frame, packed once and shared by every client that gets it.
+#[derive(Clone)]
+struct Frame {
+    op: u8,
+    head: usize,
+    wire: Bytes,
+}
+
+impl Frame {
+    fn new(op: u8, payload: &[u8]) -> Self {
+        let mut wire = Vec::with_capacity(payload.len() + 10);
+        wire.push(0x80 | op);
+        match payload.len() {
+            n @ 0..=125 => wire.push(n as u8),
+            n @ 126..=65535 => {
+                wire.push(126);
+                wire.extend((n as u16).to_be_bytes());
+            }
+            n => {
+                wire.push(127);
+                wire.extend((n as u64).to_be_bytes());
+            }
+        }
+        let head = wire.len();
+        wire.extend(payload);
+        Frame { op, head, wire: wire.into() }
+    }
+
+    fn text(text: impl AsRef<str>) -> Self {
+        Self::new(TEXT, text.as_ref().as_bytes())
+    }
+
+    fn payload(&self) -> &[u8] {
+        &self.wire[self.head..]
+    }
+}
+
+struct Conn {
+    _stop: oneshot::Sender<()>, // dropping it stops the connection
+    socket: Option<Arc<OwnedWriteHalf>>, // None when polling
+    unsent: Vec<u8>, // bytes the socket has not taken yet
+    closing: bool,
+}
+
+#[derive(PartialEq)]
+enum Flushed {
+    Idle,
+    Blocked,
+    Closed,
+    Failed,
+}
+
 // Messages are numbered from 0 per session. `buf` holds numbers base.., `cursor` is the next unsent one.
 struct Out {
-    buf: VecDeque<Message>,
+    buf: VecDeque<Frame>,
     base: u64,
     cursor: u64,
-    epoch: u64,                       // changes each time a connection takes over the session
-    conn: Option<oneshot::Sender<()>>, // dropping it stops the current connection
+    epoch: u64, // changes each time a connection takes over the session
+    conn: Option<Conn>,
     greeted: bool,
     dead: bool,
 }
@@ -65,6 +129,7 @@ struct Peer {
     rooms: DashSet<String>,
     out: Mutex<Out>,
     wake: Notify,
+    dirty: AtomicBool, // already waiting for the sender
     rate: Mutex<(Instant, u32)>,
 }
 
@@ -74,7 +139,7 @@ impl Peer {
     }
 
     // Starts a connection on this session. `received` is how many messages the client already has.
-    fn attach(&self, received: Option<u64>) -> Option<(oneshot::Receiver<()>, u64)> {
+    fn attach(&self, received: Option<u64>, socket: Option<Arc<OwnedWriteHalf>>, greeting: impl Fn() -> Frame) -> Option<(oneshot::Receiver<()>, u64)> {
         let mut o = self.out();
         if o.dead {
             return None;
@@ -90,28 +155,87 @@ impl Peer {
             o.cursor = n;
         }
         let (tx, rx) = oneshot::channel();
-        o.conn = Some(tx);
+        // The greeting goes in under the same lock, so nothing can be written before it.
+        let unsent = if socket.is_some() && received.is_some() { greeting().wire.to_vec() } else { Vec::new() };
+        o.conn = Some(Conn { _stop: tx, socket, unsent, closing: false });
         o.epoch += 1;
         Some((rx, o.epoch))
     }
 
-    fn take(&self, keep: Option<usize>) -> Vec<Message> {
+    fn take(&self, keep: usize) -> Vec<Frame> {
         let mut o = self.out();
         let from = (o.cursor - o.base) as usize;
+        let new = o.buf.range(from..).cloned().collect();
         o.cursor = o.base + o.buf.len() as u64;
-        match keep {
-            None => {
-                o.base = o.cursor;
-                o.buf.drain(..).collect()
-            }
-            Some(max) => {
-                let new = o.buf.range(from..).cloned().collect();
-                while o.buf.len() > max {
-                    o.buf.pop_front();
-                    o.base += 1;
+        o.forget(keep);
+        new
+    }
+
+    // Ping, pong and the greeting of a resumed session are not numbered.
+    fn control(&self, frame: Frame) {
+        if let Some(conn) = &mut self.out().conn {
+            conn.unsent.extend_from_slice(&frame.wire);
+        }
+    }
+
+    // Writes as much as the socket takes right now, joining small messages into one system call.
+    fn flush(&self, keep: usize) -> Flushed {
+        let mut guard = self.out();
+        let o = &mut *guard;
+        loop {
+            let Some(Conn { socket: Some(socket), unsent, closing, .. }) = &mut o.conn else { return Flushed::Idle };
+            let mut single = None;
+            if unsent.is_empty() {
+                if *closing {
+                    return Flushed::Closed;
                 }
-                new
+                let from = (o.cursor - o.base) as usize;
+                let waiting = o.buf.len() - from;
+                if waiting == 0 {
+                    return Flushed::Idle;
+                }
+                if waiting == 1 {
+                    single = Some(o.buf[from].clone()); // no copy for the common case
+                    o.cursor += 1;
+                } else {
+                    for frame in o.buf.range(from..) {
+                        unsent.extend_from_slice(&frame.wire);
+                        o.cursor += 1;
+                        if unsent.len() >= WRITE_CHUNK {
+                            break;
+                        }
+                    }
+                }
+                *closing = o.buf[(o.cursor - o.base) as usize - 1].op == CLOSE;
             }
+            let bytes = single.as_ref().map_or(&unsent[..], |f| &f.wire[..]);
+            let result = socket.try_write(bytes);
+            let written = match &result {
+                Ok(n) => *n,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => 0,
+                Err(_) => return Flushed::Failed,
+            };
+            let done = written == bytes.len();
+            match single {
+                Some(frame) if !done => unsent.extend_from_slice(&frame.wire[written..]),
+                Some(_) => {}
+                None if done && unsent.capacity() > 4096 => *unsent = Vec::new(), // idle clients hold no buffer
+                None => drop(unsent.drain(..written)),
+            }
+            o.forget(keep);
+            if !done {
+                return Flushed::Blocked;
+            }
+        }
+    }
+}
+
+impl Out {
+    // Drops sent messages beyond the newest `keep`.
+    fn forget(&mut self, keep: usize) {
+        while self.base < self.cursor && self.buf.len() > keep {
+            self.buf.pop_front();
+            self.base += 1;
         }
     }
 }
@@ -120,7 +244,9 @@ struct Hub {
     opt: Options,
     peers: DashMap<String, Arc<Peer>>,
     tokens: DashMap<String, Arc<Peer>>,
-    rooms: DashMap<String, DashSet<String>>,
+    rooms: DashMap<String, DashMap<String, Arc<Peer>>>,
+    dirty: Mutex<Vec<Arc<Peer>>>,
+    sender: Notify,
     emit: RwLock<Option<Emit>>, // None once the server is closed
 }
 
@@ -140,8 +266,9 @@ impl Hub {
         Duration::from_millis(self.opt.recover_ms.into())
     }
 
-    fn keep(&self, peer: &Peer) -> Option<usize> {
-        (peer.polling || self.opt.recover_ms > 0).then_some(self.opt.max_queue as usize)
+    // How many sent messages to hold in case the client asks for them again.
+    fn keep(&self, peer: &Peer) -> usize {
+        if peer.polling || self.opt.recover_ms > 0 { self.opt.max_queue as usize } else { 0 }
     }
 
     fn open(&self, path: &str, polling: bool) -> Arc<Peer> {
@@ -153,6 +280,7 @@ impl Hub {
             rooms: DashSet::new(),
             out: Mutex::new(out),
             wake: Notify::new(),
+            dirty: AtomicBool::new(false),
             rate: Mutex::new((Instant::now(), 0)),
         });
         self.peers.insert(peer.id.clone(), peer.clone());
@@ -197,8 +325,8 @@ impl Hub {
         });
     }
 
-    // Never blocks. A client that cannot keep up is disconnected.
-    fn push(&self, peer: &Peer, msg: Message) {
+    // Never blocks. A client that cannot keep up is disconnected. Call `sender.notify_one()` afterwards.
+    fn queue(&self, peer: &Arc<Peer>, frame: Frame) {
         let full = {
             let mut o = peer.out();
             if o.dead {
@@ -206,23 +334,52 @@ impl Hub {
             }
             let waiting = o.base + o.buf.len() as u64 - o.cursor;
             // Nobody will ever read a close message on a dropped WebSocket session.
-            let unread_close = msg.is_close() && o.conn.is_none() && !peer.polling;
+            let unread_close = frame.op == CLOSE && o.conn.is_none() && !peer.polling;
             let full = waiting >= self.opt.max_queue.into() || unread_close;
             if !full {
-                o.buf.push_back(msg);
+                o.buf.push_back(frame);
             }
             full
         };
         if full {
             self.destroy(peer);
-        } else {
+        } else if peer.polling {
             peer.wake.notify_one();
+        } else if !peer.dirty.swap(true, Ordering::AcqRel) {
+            self.dirty.lock().unwrap().push(peer.clone());
         }
     }
 
-    fn send(&self, id: &str, msg: Message) {
+    fn push(&self, peer: &Arc<Peer>, frame: Frame) {
+        self.queue(peer, frame);
+        self.sender.notify_one();
+    }
+
+    fn send(&self, id: &str, frame: Frame) {
         if let Some(p) = self.peer(id) {
-            self.push(&p, msg);
+            self.queue(&p, frame);
+        }
+    }
+
+    // One task writes to all clients: waking a task per client cost more than the writing itself.
+    async fn run_sender(&self) {
+        loop {
+            self.sender.notified().await;
+            loop {
+                let peers = std::mem::take(&mut *self.dirty.lock().unwrap());
+                if peers.is_empty() {
+                    break;
+                }
+                for (i, peer) in peers.iter().enumerate() {
+                    peer.dirty.store(false, Ordering::Release);
+                    if peer.flush(self.keep(peer)) != Flushed::Idle {
+                        peer.wake.notify_one(); // its own task waits for the socket or ends the session
+                    }
+                    if i % 64 == 63 {
+                        tokio::task::yield_now().await;
+                    }
+                }
+            }
         }
     }
 
@@ -235,7 +392,7 @@ impl Hub {
     }
 
     // False means the client broke a limit and must go.
-    fn incoming(&self, peer: &Peer, msg: Message) -> bool {
+    fn incoming(&self, peer: &Arc<Peer>, msg: Message) -> bool {
         {
             let mut rate = peer.rate.lock().unwrap();
             if rate.0.elapsed() >= Duration::from_secs(1) {
@@ -250,10 +407,14 @@ impl Hub {
             return false;
         }
         match msg {
-            Message::Text(t) if t.starts_with("[3]") => self.push(peer, Message::text("[3]")),
+            Message::Text(t) if t.starts_with("[3]") => self.push(peer, Frame::text("[3]")),
             Message::Text(t) if t.starts_with("[2,") => self.signal(peer, &t),
             Message::Text(t) => self.notify("message", &peer.id, t.to_string(), None),
             Message::Binary(b) => self.notify("message", &peer.id, String::new(), Some(b.to_vec().into())),
+            Message::Ping(data) => {
+                peer.control(Frame::new(PONG, &data));
+                peer.wake.notify_one();
+            }
             _ => {}
         }
         true
@@ -275,65 +436,78 @@ impl Hub {
     fn relay(&self, from: &str, to: &str, rooms: &[String], payload: &Value) {
         if let Some(p) = self.peer(to) {
             if rooms.iter().any(|r| p.rooms.contains(r)) {
-                self.push(&p, Message::text(json!([2, from, payload]).to_string()));
+                self.push(&p, Frame::text(json!([2, from, payload]).to_string()));
             }
         }
     }
 
-    fn hello(&self, peer: &Peer, resumed: bool) -> Message {
-        Message::text(json!([0, peer.id, peer.token, resumed, self.opt.max_per_second]).to_string())
+    fn hello(&self, peer: &Peer, resumed: bool) -> Frame {
+        Frame::text(json!([0, peer.id, peer.token, resumed, self.opt.max_per_second]).to_string())
     }
 }
 
-async fn run_ws(hub: Arc<Hub>, ws: WebSocketStream<TcpStream>, path: String, resume: Option<(String, u64)>) {
+// The reading side of a socket for tungstenite. All writing goes through Peer::flush.
+struct ReadSide(OwnedReadHalf);
+
+impl AsyncRead for ReadSide {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context, buf: &mut ReadBuf) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for ReadSide {
+    fn poll_write(self: Pin<&mut Self>, _: &mut Context, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        Poll::Ready(Ok(buf.len())) // tungstenite's own pongs; Hub::incoming sends the real ones
+    }
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+async fn run_ws(
+    hub: Arc<Hub>,
+    mut source: WebSocketStream<ReadSide>,
+    socket: Arc<OwnedWriteHalf>,
+    path: String,
+    resume: Option<(String, u64)>,
+) {
     let resumed = resume.and_then(|(token, n)| {
         let peer = hub.tokens.get(&token).map(|p| p.clone()).filter(|p| !p.polling)?;
-        let attached = peer.attach(Some(n));
+        let attached = peer.attach(Some(n), Some(socket.clone()), || hub.hello(&peer, true));
         if attached.is_none() {
             hub.destroy(&peer);
         }
         attached.map(|a| (peer, a))
     });
-    let is_resumed = resumed.is_some();
     let (peer, (mut kicked, epoch)) = match resumed {
         Some(r) => r,
         None => {
             let peer = hub.open(&path, false);
-            let Some(a) = peer.attach(None) else { return };
+            let Some(a) = peer.attach(None, Some(socket.clone()), || hub.hello(&peer, false)) else { return };
             (peer, a)
         }
     };
 
-    let (mut sink, mut source) = ws.split();
     // Both return true when the session should end, false when only the connection was lost.
     let writer = async {
-        if is_resumed && sink.send(hub.hello(&peer, true)).await.is_err() {
-            return false;
-        }
         let mut ping = tokio::time::interval(PING_EVERY);
         ping.tick().await; // the first tick is immediate
         loop {
-            let batch = peer.take(hub.keep(&peer));
-            if batch.is_empty() {
-                tokio::select! {
+            match peer.flush(hub.keep(&peer)) {
+                Flushed::Closed => return true,
+                Flushed::Failed => return false,
+                Flushed::Blocked => {
+                    if socket.writable().await.is_err() {
+                        return false;
+                    }
+                }
+                Flushed::Idle => tokio::select! {
                     _ = peer.wake.notified() => {}
-                    _ = ping.tick() => if sink.send(Message::Ping(Bytes::new())).await.is_err() { return false },
-                }
-                continue;
-            }
-            // Write everything already waiting, then flush once (fewer system calls).
-            for msg in batch {
-                let last = msg.is_close();
-                if sink.feed(msg).await.is_err() {
-                    return false;
-                }
-                if last {
-                    let _ = sink.flush().await;
-                    return true;
-                }
-            }
-            if sink.flush().await.is_err() {
-                return false;
+                    _ = ping.tick() => peer.control(Frame::new(PING, &[])),
+                },
             }
         }
     };
@@ -376,7 +550,7 @@ impl Drop for Polling {
 }
 
 async fn poll(hub: Arc<Hub>, peer: Arc<Peer>, received: u64) -> Option<Value> {
-    let (mut kicked, epoch) = peer.attach(Some(received))?;
+    let (mut kicked, epoch) = peer.attach(Some(received), None, || hub.hello(&peer, true))?;
     let _guard = Polling { hub: hub.clone(), peer: peer.clone(), epoch };
     let deadline = tokio::time::Instant::now() + POLL_WAIT;
     let batch = loop {
@@ -390,18 +564,17 @@ async fn poll(hub: Arc<Hub>, peer: Arc<Peer>, received: u64) -> Option<Value> {
             _ = &mut kicked => return None,
         }
     };
-    if batch.iter().any(|m| m.is_close()) {
+    if batch.iter().any(|f| f.op == CLOSE) {
         hub.destroy(&peer);
     }
-    let frames = batch.iter().filter_map(|m| match m {
-        Message::Text(t) => Some(json!(t.as_str())),
-        Message::Binary(b) => Some(json!({ "b": BASE64.encode(b) })),
-        _ => None,
+    let frames = batch.iter().filter(|f| f.op != CLOSE).map(|f| match f.op {
+        BINARY => json!({ "b": BASE64.encode(f.payload()) }),
+        _ => json!(String::from_utf8_lossy(f.payload())),
     });
     Some(frames.collect())
 }
 
-async fn receive_post(hub: &Hub, peer: &Peer, body: Incoming) -> Option<()> {
+async fn receive_post(hub: &Hub, peer: &Arc<Peer>, body: Incoming) -> Option<()> {
     // Room for one message of the largest size after JSON escaping or base64, plus a small batch before it.
     let body = Limited::new(body, hub.opt.max_message as usize * 4 + 256 * 1024);
     let bytes = timeout(HTTP_TIMEOUT, body.collect()).await.ok()?.ok()?.to_bytes();
@@ -454,9 +627,10 @@ async fn http(hub: Arc<Hub>, mut req: Request<Incoming>) -> Response<Full<Bytes>
                 .read_buffer_size(4096)
                 .max_message_size(max)
                 .max_frame_size(max);
-            let stream = parts.io.into_inner();
-            let ws = WebSocketStream::from_partially_read(stream, parts.read_buf.to_vec(), Role::Server, Some(config)).await;
-            run_ws(hub, ws, path, resume).await;
+            let (read, write) = parts.io.into_inner().into_split();
+            let read = ReadSide(read);
+            let ws = WebSocketStream::from_partially_read(read, parts.read_buf.to_vec(), Role::Server, Some(config)).await;
+            run_ws(hub, ws, Arc::new(write), path, resume).await;
         });
         return Response::builder()
             .status(StatusCode::SWITCHING_PROTOCOLS)
@@ -489,7 +663,7 @@ async fn http(hub: Arc<Hub>, mut req: Request<Incoming>) -> Response<Full<Bytes>
 pub struct Server {
     hub: Arc<Hub>,
     port: u16,
-    accept: tokio::task::JoinHandle<()>,
+    tasks: [tokio::task::JoinHandle<()>; 2],
 }
 
 #[napi_derive::module_init]
@@ -511,9 +685,13 @@ pub async fn listen(opt: Options, on_event: Emit) -> Result<Server> {
         peers: DashMap::new(),
         tokens: DashMap::new(),
         rooms: DashMap::new(),
+        dirty: Mutex::new(Vec::new()),
+        sender: Notify::new(),
         emit: RwLock::new(Some(on_event)),
     });
     let shared = hub.clone();
+    let sending = hub.clone();
+    let sender = tokio::spawn(async move { sending.run_sender().await });
     let accept = tokio::spawn(async move {
         loop {
             let Ok((stream, _)) = listener.accept().await else {
@@ -536,13 +714,13 @@ pub async fn listen(opt: Options, on_event: Emit) -> Result<Server> {
             });
         }
     });
-    Ok(Server { hub, port, accept })
+    Ok(Server { hub, port, tasks: [accept, sender] })
 }
 
-fn message(data: Either<String, Buffer>) -> Message {
+fn frame(data: Either<String, Buffer>) -> Frame {
     match data {
-        Either::A(text) => Message::Text(Utf8Bytes::from(text)),
-        Either::B(bin) => Message::Binary(Bytes::copy_from_slice(&bin)),
+        Either::A(text) => Frame::text(text),
+        Either::B(bin) => Frame::new(BINARY, &bin),
     }
 }
 
@@ -557,20 +735,20 @@ impl Server {
     pub fn hello(&self, id: String) {
         if let Some(p) = self.hub.peer(&id) {
             p.out().greeted = true;
-            self.hub.push(&p, self.hub.hello(&p, false));
+            self.hub.queue(&p, self.hub.hello(&p, false));
         }
     }
 
     #[napi]
     pub fn send(&self, id: String, data: Either<String, Buffer>) {
-        self.hub.send(&id, message(data));
+        self.hub.send(&id, frame(data));
     }
 
     #[napi]
     pub fn join(&self, id: String, room: String) {
         if let Some(p) = self.hub.peer(&id) {
             p.rooms.insert(room.clone());
-            self.hub.rooms.entry(room.clone()).or_default().insert(id);
+            self.hub.rooms.entry(room.clone()).or_default().insert(id, p.clone());
             // The client may have left between the two lines above.
             let dead = p.out().dead;
             if dead {
@@ -589,16 +767,23 @@ impl Server {
     // One call from JavaScript; Rust does the fan-out. The bytes are shared, not copied.
     #[napi]
     pub fn publish(&self, room: String, data: Either<String, Buffer>, except: Option<String>) {
-        let ids: Vec<String> = match self.hub.rooms.get(&room) {
-            Some(m) => m.iter().map(|i| i.key().clone()).collect(),
+        // Collected first: dropping a slow client changes the room.
+        let peers: Vec<Arc<Peer>> = match self.hub.rooms.get(&room) {
+            Some(m) => m.iter().map(|p| p.clone()).collect(),
             None => return,
         };
-        let msg = message(data);
-        for id in ids {
-            if Some(&id) != except.as_ref() {
-                self.hub.send(&id, msg.clone());
+        let frame = frame(data);
+        for peer in peers {
+            if Some(&peer.id) != except.as_ref() {
+                self.hub.queue(&peer, frame.clone());
             }
         }
+    }
+
+    // Starts writing what hello, send, publish and disconnect have queued.
+    #[napi]
+    pub fn flush(&self) {
+        self.hub.sender.notify_one();
     }
 
     // A signal that arrived from another server.
@@ -611,16 +796,16 @@ impl Server {
 
     #[napi]
     pub fn disconnect(&self, id: String) {
-        self.hub.send(&id, Message::Close(None));
+        self.hub.send(&id, Frame::new(CLOSE, &[]));
     }
 
     #[napi]
     pub fn close(&self) {
-        self.accept.abort();
         let peers: Vec<Arc<Peer>> = self.hub.peers.iter().map(|p| p.clone()).collect();
         for p in peers {
             self.hub.destroy(&p);
         }
+        self.tasks.iter().for_each(|t| t.abort());
         // Lets Node exit; queued events are still delivered.
         self.hub.emit.write().unwrap().take();
     }

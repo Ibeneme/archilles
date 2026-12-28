@@ -13,9 +13,9 @@ crate-type = ["cdylib"]
 [dependencies]
 napi = { version = "3", default-features = false, features = ["napi8", "tokio_rt"] }
 napi-derive = "3"
-tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util"] }
 tokio-tungstenite = "0.28"
-futures-util = { version = "0.3", features = ["sink"] }
+futures-util = { version = "0.3" }
 serde_json = "1"
 dashmap = "6"
 hyper = { version = "1", features = ["server", "http1"] }

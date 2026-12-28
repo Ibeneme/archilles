@@ -6,6 +6,8 @@ const { createServer } = require('../../index.js');
 const files = {
   '/': ['index.html', 'text/html; charset=utf-8'],
   '/client/index.js': ['../../client/index.js', 'text/javascript'],
+  '/client/codec.js': ['../../client/codec.js', 'text/javascript'],
+  '/client/poll.js': ['../../client/poll.js', 'text/javascript'],
   '/client/webrtc.js': ['../../client/webrtc.js', 'text/javascript'],
 };
 

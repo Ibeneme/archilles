@@ -170,6 +170,31 @@ test('saved messages: history in pages, live, no duplicates, permissions', opts,
   assert.equal(await refused, 'secret');
 });
 
+test('pruning old saved messages does not break readers or numbering', opts, async (t) => {
+  const store = sqliteStore(tmp(t));
+  t.after(() => store.close());
+  const io = await start(t, { store, authorizeStream: () => true });
+  for (const i of range(20)) await io.append('s', i);
+  store.prune('s', 5);
+  const c = await online(t, io.port);
+  const got = [];
+  c.subscribe('s', (d) => got.push(d), { after: 3 });
+  await until(() => got.length === 5);
+  assert.equal(await io.append('s', 21), 21);
+  await until(() => got.length === 6);
+  assert.deepEqual(got, range(6, 16));
+});
+
+test('publishing many messages at once stays under the rate limit', opts, async (t) => {
+  const store = sqliteStore(tmp(t));
+  t.after(() => store.close());
+  const io = await start(t, { store, authorizeStream: () => true });
+  const c = await online(t, io.port);
+  const { id } = c;
+  assert.deepEqual(await Promise.all(range(150).map((i) => c.publish('s', i))), range(150));
+  assert.equal(c.id, id, 'hit the rate limit');
+});
+
 test('saved messages survive kill -9 in the middle of sending', opts, async (t) => {
   const file = tmp(t);
   const run = async (port) => {

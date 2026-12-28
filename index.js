@@ -27,16 +27,25 @@ async function createServer({
   const share = (...message) => {
     if (adapter) Promise.resolve().then(() => adapter.publish(JSON.stringify([node, ...message]))).catch(log('adapter publish failed'));
   };
-  const send = (id, raw) => server.send(id, bytes(raw));
+  // Once per event loop turn, so messages sent together leave in one system call per client.
+  let flushing = false;
+  const flush = () => {
+    if (flushing) return;
+    flushing = true;
+    setImmediate(() => { flushing = false; server.flush(); });
+  };
+  const send = (id, raw) => { server.send(id, bytes(raw)); flush(); };
+  const disconnect = (id) => { server.disconnect(id); flush(); };
   function publish(room, raw, except) {
     server.publish(room, bytes(raw), except);
+    flush();
     share('room', room, toWire(raw), except);
   }
   function fromOtherServer(text) {
     try {
       const [from, kind, ...rest] = JSON.parse(text);
       if (from === node) return;
-      if (kind === 'room') server.publish(rest[0], fromWire(rest[1]), rest[2] ?? undefined);
+      if (kind === 'room') { server.publish(rest[0], fromWire(rest[1]), rest[2] ?? undefined); flush(); }
       else if (kind === 'signal') server.signal(rest[0], rest[1], rest[2], JSON.stringify(rest[3]));
     } catch (e) { log('bad message from adapter')(e); }
   }
@@ -77,7 +86,7 @@ async function createServer({
         acks.set(ackId, { resolve: done(resolve), reject: done(reject) });
         send(id, raw);
       }),
-      disconnect: () => server.disconnect(id),
+      disconnect: () => disconnect(id),
     };
     const state = { socket, handlers, acks, pending: [], ready: false };
     sockets.set(id, state);
@@ -92,15 +101,16 @@ async function createServer({
       for (const check of ns.checks) allowed = allowed && (await check(socket)) !== false;
       if (!sockets.has(id)) return; // left while we were checking
       if (!allowed) {
-        server.send(id, '[4]');
-        return server.disconnect(id);
+        send(id, '[4]');
+        return disconnect(id);
       }
       server.hello(id);
+      flush();
       state.ready = true;
       ns.onConnection(socket);
     } catch (e) {
       log('authorize, middleware or connection handler error')(e);
-      return server.disconnect(id);
+      return disconnect(id);
     }
     state.pending.splice(0).forEach((raw) => receive(state, raw));
   }

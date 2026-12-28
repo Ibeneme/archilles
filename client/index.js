@@ -16,7 +16,7 @@ export function connect(url, {
   const streams = new Map(); // name -> { last, seen, syncing, fn }
   const outbox = new Map(); // id -> { raw, sent, resolve, reject }
   const waiting = []; // sent once online
-  let link, retry = 0, pick = 0, nextAck = 1, stopped = false, reconnectTimer, pumpTimer, gap = 20;
+  let link, retry = 0, pick = 0, nextAck = 1, stopped = false, reconnectTimer, pumpTimer, gap = 20, nextPump = 0;
   let token, received = 0; // lets the server resend what a dropped connection missed
 
   const fire = (name, ...args) => handlers.get(name)?.forEach((fn) => fn(...args));
@@ -100,10 +100,12 @@ export function connect(url, {
     clearTimeout(pumpTimer);
     if (!socket.id || !outbox.size) return;
     const now = Date.now();
+    if (now < nextPump) { pumpTimer = setTimeout(pump, nextPump - now); return; }
     for (const m of outbox.values()) {
       if (now - m.sent < RETRY_PUBLISH) continue;
       m.sent = now;
       link.send(m.raw);
+      nextPump = now + gap;
       pumpTimer = setTimeout(pump, gap);
       return;
     }
