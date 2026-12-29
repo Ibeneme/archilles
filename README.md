@@ -1,20 +1,21 @@
 # Archilles
 
-Make your app live. People see new messages, orders, scores and players the moment they happen, without refreshing the page.
+**Real-time communication for your app.** Archilles sends messages between people, apps and servers the moment they happen: chat, notifications, live updates, multiplayer games and calls.
 
-You write a few lines of JavaScript in plain words. A fast core written in Rust does the hard work.
+You write a few lines of JavaScript in plain words. A fast core written in Rust carries the messages.
 
-- **Rooms**: send to one person, one room or everyone
+- **Live messages** to one person, one room or everyone
+- **Questions and answers**: send a message and wait for the reply
 - **Who is here**: see who is online
-- **No lost messages**: people who lose signal come back and catch up
-- **Saved messages** that arrive once and in order, even after a crash
+- **Reconnects**: people who lose signal come back and catch up
+- **Guaranteed messages** that arrive once and in order, even after a crash
 - **Calls**: voice, video and fast game data, straight between two people
-- **Many servers that act as one**, when your app grows
+- **Many servers that act as one**, when more people join
 - **Works with** JavaScript, Python, Go, PHP, Ruby and Swift
 
 **Status:** version 0.3, with no known production use yet.
 
-## Your first live app
+## Your first real-time app
 
 You need [Node](https://nodejs.org) 22.13 or newer. This makes a chat in two files.
 
@@ -243,9 +244,9 @@ $me->leave();
 
 Each call makes about four short requests, so in Rails put it in a job.
 
-## Messages that must not get lost
+## Live messages that must not get lost
 
-`send` sends once. For orders, payments or chat history, use `save`: the message is stored first, gets a number, and is fetched again after a long time offline or a server crash. Messages about the same thing share a *topic*, such as `orders:7`.
+Archilles is not a database. But some live messages must arrive, such as a paid order or a chat message. `send` sends once; for these, use `save`: the message is stored first, gets a number, and is fetched again after a long time offline or a server crash. Messages about the same thing share a *topic*, such as `orders:7`.
 
 On the server:
 
@@ -369,18 +370,9 @@ The same send-and-return test on linked servers, all on that one machine: 980,00
 
 Measure your own app before you rely on these numbers.
 
-## Work on Archilles
+## Help improve it
 
-Needs Rust 1.85 or newer.
-
-```bash
-npm install
-npm run build
-npm test
-npm run example
-```
-
-The example is a chat at http://127.0.0.1:8080. Open it in two tabs.
+See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Made by
 
