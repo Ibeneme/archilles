@@ -53,7 +53,10 @@ type pollLink struct {
 var errGone = errors.New("archilles: session ended")
 
 func newPoll(url string) *pollLink {
-	return &pollLink{url: strings.Replace(url, "ws", "http", 1)}
+	if rest, ok := strings.CutPrefix(url, "ws"); ok {
+		url = "http" + rest
+	}
+	return &pollLink{url: url}
 }
 
 func (l *pollLink) call(ctx context.Context, control string, body []byte, limit time.Duration) ([]json.RawMessage, error) {

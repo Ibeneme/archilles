@@ -8,6 +8,12 @@ Archilles.open(ARGV[0]) do |c|
   bytes = (0..255).to_a.pack("C*")
   check "binary echo", c.request("echo", bytes), bytes
   check "server request", c.request("ask me"), 42
+  [[Archilles::Error, -> { c.request("fail") }], [ArgumentError, -> { c.publish("s", "x" * 70_000) }]].each do |error, bad|
+    bad.call
+    abort "FAILED: expected #{error}"
+  rescue error => e
+    abort "FAILED: #{e.class}" if e.is_a?(Archilles::TimedOut)
+  end
   saved, live = [], []
   c.subscribe("s") { |d, seq| saved << [d, seq] }
   check "publish", (1..20).map { |i| c.publish("s", i, id: i.to_s) }, (1..20).to_a

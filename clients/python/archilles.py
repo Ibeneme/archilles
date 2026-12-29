@@ -1,6 +1,8 @@
 """Asyncio client for Archilles servers. See PROTOCOL.md."""
 import asyncio
 import base64
+import concurrent.futures
+import http.client
 import inspect
 import json
 import logging
@@ -14,6 +16,8 @@ import websockets
 log = logging.getLogger("archilles")
 RESYNC_EVERY = 60
 RETRY_PUBLISH = 10
+# ValueError: a proxy can answer with a page that is not JSON.
+_NETWORK_ERRORS = (OSError, ValueError, http.client.HTTPException, asyncio.TimeoutError, websockets.WebSocketException)
 
 
 def _encode(msg):
@@ -41,18 +45,18 @@ class _Poll:
     """
 
     def __init__(self, url):
-        self._url = url.replace("ws", "http", 1)
+        self._url = "http" + url[2:] if url.startswith("ws") else url
+        # Its own threads: in the shared pool, waiting polls of other clients would block sending.
+        self._threads = concurrent.futures.ThreadPoolExecutor(3)  # a poll, a send and a close
         self._token, self._received, self._inbox = None, 0, []
 
     async def __aenter__(self):
         return self
 
     async def __aexit__(self, *_):
-        if self._token:
-            try:  # also ends a poll still waiting in its thread
-                await self._call(f"{self._token}.close", [], 2)
-            except OSError:
-                pass
+        await self.close()
+        self._token = None
+        self._threads.shutdown(wait=False)
 
     async def _call(self, control, body=None, timeout=30):
         url = f"{self._url}{'&' if '?' in self._url else '?'}_oxi={control}"
@@ -63,7 +67,7 @@ class _Poll:
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 return json.load(response)
 
-        return await asyncio.to_thread(fetch)
+        return await asyncio.get_running_loop().run_in_executor(self._threads, fetch)
 
     async def recv(self):
         failures = 0
@@ -72,7 +76,7 @@ class _Poll:
                 self._inbox = await self._call(f"{self._token}.{self._received}" if self._token else "poll")
             except urllib.error.HTTPError:
                 raise  # the session is over
-            except OSError:
+            except _NETWORK_ERRORS:
                 failures += 1
                 if not self._token or failures > 3:
                     raise
@@ -91,7 +95,12 @@ class _Poll:
         await self._call(self._token, [raw if isinstance(raw, str) else {"b": base64.b64encode(raw).decode()}], 15)
 
     async def close(self):
-        await self.__aexit__()
+        """Ends the session, which also ends a poll still waiting in its thread."""
+        if self._token:
+            try:
+                await self._call(f"{self._token}.close", [], 2)
+            except _NETWORK_ERRORS:
+                pass
 
 
 class Archilles:
@@ -103,9 +112,10 @@ class Archilles:
         self._url, self._queue, self._transports = url, queue, transports
         self._handlers, self._acks, self._streams, self._outbox = {}, {}, {}, {}
         self._waiting, self._next_ack, self._ws = [], 1, None
-        self._token, self._received, self._limit = None, 0, 100
+        self._token, self._received, self._limit, self._max = None, 0, 100, 0
         self._online, self._more, self._tasks = asyncio.Event(), asyncio.Event(), set()
         self._writes = asyncio.Queue()
+        self._ended = None  # why no more messages can be published
         self._main = asyncio.create_task(self._run())
 
     def on(self, name, fn):
@@ -144,6 +154,10 @@ class Archilles:
     async def publish(self, stream, data=None, id=None):
         """Returns the message number once the server has saved it. Retries until then."""
         id = id or str(uuid.uuid4())
+        if self._ended:
+            raise self._ended
+        if id in self._outbox:
+            raise ValueError(f"{id} is already being published")
         future = asyncio.get_running_loop().create_future()
         self._outbox[id] = [json.dumps([6, stream, id, data]), 0, future]
         self._more.set()
@@ -155,9 +169,13 @@ class Archilles:
     async def close(self):
         self._main.cancel()
         await asyncio.gather(self._main, return_exceptions=True)
+        self._give_up(ConnectionError("closed"))
+
+    def _give_up(self, error):
+        self._ended = error
         for item in self._outbox.values():
             if not item[2].done():
-                item[2].set_exception(ConnectionError("closed"))
+                item[2].set_exception(error)
 
     def _send(self, raw):
         if self.id:
@@ -222,12 +240,13 @@ class Archilles:
                                 self._token = None
                             jobs = [asyncio.create_task(job()) for job in (self._write, self._pump, self._resync)]
                         elif msg[0] == 4:
+                            self._give_up(PermissionError("refused"))
                             return self._fire("refused", None)
                         else:
                             self._received += 1
                             self._receive(msg)
                         raw = await self._ws.recv()
-            except (OSError, asyncio.TimeoutError, websockets.WebSocketException):
+            except _NETWORK_ERRORS:
                 pass
             finally:
                 for job in jobs:
@@ -240,7 +259,8 @@ class Archilles:
             retry += 1
 
     def _hello(self, msg):
-        _, self.id, self._token, self.recovered, self._limit = msg
+        self.id, self._token, self.recovered, self._limit = msg[1:5]
+        self._max = int(self._token.partition("-")[2] or 0)
         if not self.recovered:
             self._received = 1
         self._fire("connect")  # first, so handlers can rejoin rooms before queued messages go out
@@ -259,6 +279,10 @@ class Archilles:
             future = self._acks.get(msg[1])
             if future and not future.done():
                 future.set_result(msg[2] if len(msg) > 2 else None)
+        elif kind == 8:
+            future = self._acks.get(msg[1])
+            if future and not future.done():
+                future.set_exception(RuntimeError(msg[2]))
         elif kind == 2:
             self._fire("signal", {"from": msg[1], "payload": msg[2]})
         elif kind == 5:
@@ -304,7 +328,7 @@ class Archilles:
         while True:
             try:
                 await self._ws.send(await self._writes.get())
-            except (OSError, websockets.ConnectionClosed):
+            except (*_NETWORK_ERRORS, RuntimeError):  # RuntimeError: the threads are already gone
                 return await self._ws.close()  # makes _run reconnect
 
     async def _resync(self):
@@ -316,8 +340,12 @@ class Archilles:
     async def _pump(self):
         """Sends unsaved messages one at a time, at no more than half the server's rate limit."""
         while True:
+            for item in list(self._outbox.values()):
+                # The server would hang up, and again after every reconnect.
+                if self._max and len(item[0].encode()) > self._max and not item[2].done():
+                    item[2].set_exception(ValueError(f"too large: the server allows {self._max} bytes"))
             now = asyncio.get_running_loop().time()
-            due = next((m for m in self._outbox.values() if not m[1] or now - m[1] > RETRY_PUBLISH), None)
+            due = next((m for m in self._outbox.values() if not m[2].done() and (not m[1] or now - m[1] > RETRY_PUBLISH)), None)
             if due:
                 due[1] = now
                 self._writes.put_nowait(due[0])
