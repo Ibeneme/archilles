@@ -1,7 +1,7 @@
 {
   "name": "archilles",
   "version": "0.3.0",
-  "description": "Live chat, rooms, presence, saved messages and calls for your app, in plain words. Fast Rust core, easy JavaScript",
+  "description": "Real-time communication for your app: live messages, rooms, presence and calls, in plain words. Fast Rust core, easy JavaScript",
   "license": "MIT",
   "main": "index.js",
   "exports": {
