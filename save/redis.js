@@ -8,7 +8,7 @@ seq = redis.call('RPUSH', KEYS[1], ARGV[2])
 redis.call('HSET', KEYS[2], ARGV[1], seq)
 return seq`;
 
-function redisStore(client, prefix = 'archilles') {
+function saveToRedis(client, prefix = 'archilles') {
   const key = (stream, part) => `${prefix}:{${stream}}:${part}`;
   return {
     append: async (stream, id, data) => Number(await client.eval(APPEND, {
@@ -18,4 +18,4 @@ function redisStore(client, prefix = 'archilles') {
       .map((text, i) => [after + i + 1, JSON.parse(text)]),
   };
 }
-module.exports = { redisStore };
+module.exports = { saveToRedis };

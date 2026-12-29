@@ -17,44 +17,44 @@
   <label for="text">Message</label>
   <input id="text" autocomplete="off" maxlength="500">
   <button>Send</button>
-  <button type="button" id="wave">Wave directly (WebRTC)</button>
+  <button type="button" id="wave">Wave directly</button>
 </form>
 <script type="module">
-  import { connect } from '/client/index.js';
-  import { createPeer } from '/client/webrtc.js';
+  import { join } from '/client/index.js';
+  import { startCall } from '/client/call.js';
 
   const $ = (id) => document.getElementById(id);
   const name = 'guest-' + Math.random().toString(36).slice(2, 6);
-  const peers = new Map(); // id -> { peer, channel }
+  const calls = new Map(); // id -> { call, line }
   const log = (text) => { const li = document.createElement('li'); li.textContent = text; $('log').append(li); };
 
-  const socket = connect(`ws://127.0.0.1:3001/?name=${name}`);
+  const me = join(`ws://127.0.0.1:3001/?name=${name}`);
 
-  function add([id, peerName], polite) {
-    const peer = createPeer(socket, id, { polite });
-    const channel = peer.fast();
-    channel.onopen = () => log(`Direct link to ${peerName} is open`);
-    channel.onmessage = () => log(`${peerName} waved directly`);
-    peers.set(id, { peer, channel });
+  function add([id, theirName]) {
+    const call = startCall(me, id);
+    const line = call.fast();
+    line.onopen = () => log(`Direct link to ${theirName} is open`);
+    line.onmessage = () => log(`${theirName} waved directly`);
+    calls.set(id, { call, line });
   }
-  function remove(id) { peers.get(id)?.peer.close(); peers.delete(id); }
+  function remove(id) { calls.get(id)?.call.end(); calls.delete(id); }
 
-  socket.on('connect', async () => {
+  me.onJoin(async () => {
     $('status').textContent = `Online as ${name}`;
-    (await socket.request('join')).forEach((p) => add(p, true));
+    (await me.ask('enter')).forEach(add);
   });
-  socket.on('disconnect', () => { $('status').textContent = 'Offline, reconnecting…'; [...peers.keys()].forEach(remove); });
-  socket.on('peer-joined', (p) => { log(`${p[1]} joined`); add(p, false); });
-  socket.on('peer-left', remove);
-  socket.on('chat', (m) => log(`${m.name}: ${m.text}`));
+  me.onDrop(() => { $('status').textContent = 'Offline, reconnecting…'; [...calls.keys()].forEach(remove); });
+  me.on('arrived', (person) => { log(`${person[1]} joined`); add(person); });
+  me.on('left', remove);
+  me.on('chat', (m) => log(`${m.name}: ${m.text}`));
 
   $('form').onsubmit = (e) => {
     e.preventDefault();
-    if ($('text').value && socket.emit('chat', $('text').value)) $('text').value = '';
+    if ($('text').value && me.send('chat', $('text').value)) $('text').value = '';
   };
   $('wave').onclick = () => {
-    const open = [...peers.values()].filter((p) => p.channel.readyState === 'open');
-    open.forEach((p) => p.channel.send('wave'));
+    const open = [...calls.values()].filter((c) => c.line.readyState === 'open');
+    open.forEach((c) => c.line.send('wave'));
     log(open.length ? `You waved to ${open.length}` : 'No direct links yet');
   };
 </script>

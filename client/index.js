@@ -8,8 +8,9 @@ const RESYNC_EVERY = 60000; // finds a saved message whose live copy was lost be
 const newId = () => globalThis.crypto?.randomUUID?.()
   ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}`;
 
-export function connect(url, {
-  WebSocketImpl = globalThis.WebSocket, fetchImpl = (...a) => globalThis.fetch(...a), transports = ['ws', 'poll'], queue = 64, maxRetryMs = 10000,
+// The ways a client can talk to its server: 'live' keeps one connection open, 'http' asks again and again.
+export function join(url, {
+  Connection = globalThis.WebSocket, fetch = (...a) => globalThis.fetch(...a), ways = ['live', 'http'], maxWaiting = 64, maxRetryMs = 10000,
 } = {}) {
   const handlers = new Map();
   const acks = new Map();
@@ -22,23 +23,29 @@ export function connect(url, {
 
   const fire = (name, ...args) => handlers.get(name)?.forEach((fn) => fn(...args));
   function send(raw) {
-    if (socket.id) link.send(raw);
-    else if (!stopped && waiting.length < queue) waiting.push(raw);
+    if (me.id) link.send(raw);
+    else if (!stopped && waiting.length < maxWaiting) waiting.push(raw);
     else return false;
     return true;
   }
 
-  const socket = {
+  // Symbols, so no message from the server can look like one of these.
+  const [JOIN, DROP, REFUSED, DIRECT] = ['join', 'drop', 'refused', 'direct'].map(Symbol);
+  const me = {
     id: null,
-    recovered: false, // true when the last reconnect kept rooms and missed messages
+    remembered: false, // true when the last reconnect kept rooms and missed messages
     on(name, fn) {
       if (!handlers.has(name)) handlers.set(name, new Set());
       handlers.get(name).add(fn);
       return () => handlers.get(name).delete(fn);
     },
-    // Queued while offline. Returns false if the queue is full.
-    emit: (name, data) => send(event(name, data)),
-    request(name, data, ms = 5000) {
+    onJoin: (fn) => me.on(JOIN, fn), // also after every reconnect
+    onDrop: (fn) => me.on(DROP, fn),
+    onRefused: (fn) => me.on(REFUSED, fn),
+    onDirect: (fn) => me.on(DIRECT, fn),
+    // Waits while offline. Returns false if too many are waiting.
+    send: (name, data) => send(event(name, data)),
+    ask(name, data, ms = 5000) {
       return new Promise((resolve, reject) => {
         const ackId = nextAck++;
         const raw = event(name, data, ackId);
@@ -48,33 +55,34 @@ export function connect(url, {
         if (!send(raw)) { clearTimeout(t); acks.delete(ackId); reject(new Error('offline')); }
       });
     },
-    signal(to, payload) {
-      if (socket.id) link.send(JSON.stringify([2, to, payload]));
+    // To one person who shares a room with you.
+    sendTo(id, data) {
+      if (me.id) link.send(JSON.stringify([2, id, data]));
     },
     // Delivers saved messages in order from `after`, then live ones, and fetches anything missed.
-    subscribe(stream, fn, { after = 0 } = {}) {
-      if (streams.has(stream)) throw new Error(`already subscribed to ${stream}`);
+    follow(stream, fn, { after = 0 } = {}) {
+      if (streams.has(stream)) throw new Error(`already following ${stream}`);
       streams.set(stream, { last: after, seen: after, syncing: false, fn });
-      if (socket.id) sync(stream);
+      if (me.id) sync(stream);
       return () => {
-        if (streams.delete(stream) && socket.id) link.send(JSON.stringify([7, stream]));
+        if (streams.delete(stream) && me.id) link.send(JSON.stringify([7, stream]));
       };
     },
     // Resolves with the message number once the server has saved it. Retries until then.
-    publish(stream, data, { id = newId() } = {}) {
+    save(stream, data, { id = newId() } = {}) {
       return new Promise((resolve, reject) => {
         if (stopped) throw new Error('closed');
-        if (outbox.has(id)) throw new Error(`${id} is already being published`);
+        if (outbox.has(id)) throw new Error(`${id} is already being saved`);
         if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) throw new TypeError('saved messages must be JSON, not bytes');
         outbox.set(id, { raw: JSON.stringify([6, stream, id, data ?? null]), sent: 0, resolve, reject });
         pump();
       });
     },
     // For when you know the server is back. Checks the connection if there seems to be one.
-    reconnect() {
-      if (socket.id) link.send('[3]'); else reopen?.();
+    retry() {
+      if (me.id) link.send('[3]'); else reopen?.();
     },
-    close() {
+    leave() {
       stopped = true;
       clearTimeout(reconnectTimer);
       clearTimeout(pumpTimer);
@@ -95,7 +103,7 @@ export function connect(url, {
   function saved(stream, prev, rows, more) {
     const s = streams.get(stream);
     if (!s) return;
-    if (prev === null) { streams.delete(stream); return fire('refused', stream); }
+    if (prev === null) { streams.delete(stream); return fire(REFUSED, stream); }
     if (rows.length) s.seen = Math.max(s.seen, rows.at(-1)[0]);
     if (prev > s.last) { if (!s.syncing) sync(stream); return; } // something is missing
     for (const [seq, data] of rows) {
@@ -109,7 +117,7 @@ export function connect(url, {
   // One at a time, at no more than half the server's rate limit.
   function pump() {
     clearTimeout(pumpTimer);
-    if (!socket.id || !outbox.size) return;
+    if (!me.id || !outbox.size) return;
     const now = Date.now();
     if (now < nextPump) { pumpTimer = setTimeout(pump, nextPump - now); return; }
     for (const [id, m] of outbox) {
@@ -131,9 +139,9 @@ export function connect(url, {
 
   function open() {
     reopen = undefined;
-    const polling = transports[pick % transports.length] === 'poll';
+    const polling = ways[pick % ways.length] === 'http';
     const resume = !polling && token ? `${url.includes('?') ? '&' : '?'}_oxi=${token}.${received}` : '';
-    const mine = polling ? openPoll(url, fetchImpl) : new WebSocketImpl(url + resume);
+    const mine = polling ? openPoll(url, fetch) : new Connection(url + resume);
     let greeted = false, over = false, heartbeat, resync, silent = false;
     link = mine;
     mine.binaryType = 'arraybuffer';
@@ -146,7 +154,7 @@ export function connect(url, {
       clearInterval(heartbeat);
       clearInterval(resync);
       pick = greeted ? 0 : pick + 1; // never got through: try the other way
-      if (socket.id) { socket.id = null; fire('disconnect'); }
+      if (me.id) { me.id = null; fire(DROP); }
       if (stopped) return;
       const wait = Math.min(maxRetryMs, 250 * 2 ** retry++) * (0.5 + Math.random() / 2);
       reopen = () => { clearTimeout(reconnectTimer); retry = 0; open(); };
@@ -163,8 +171,8 @@ export function connect(url, {
       token = polling ? undefined : newToken;
       gap = 2000 / limit;
       retry = 0;
-      socket.id = id;
-      socket.recovered = Boolean(resumed);
+      me.id = id;
+      me.remembered = Boolean(resumed);
       // Browsers hide WebSocket pings, so check the connection ourselves. Polling notices on its own.
       if (!polling) {
         heartbeat = setInterval(() => {
@@ -173,9 +181,9 @@ export function connect(url, {
           mine.send('[3]');
         }, PING_EVERY);
       }
-      fire('connect', id); // first, so handlers can rejoin rooms before queued messages go out
-      while (waiting.length && socket.id) link.send(waiting.shift());
-      if (!socket.id) return;
+      fire(JOIN, id); // first, so handlers can rejoin rooms before queued messages go out
+      while (waiting.length && me.id) link.send(waiting.shift());
+      if (!me.id) return;
       const syncAll = () => { for (const name of streams.keys()) sync(name); };
       syncAll();
       resync = setInterval(syncAll, RESYNC_EVERY);
@@ -195,9 +203,9 @@ export function connect(url, {
       if (typeof type === 'string') {
         fire(type, a, (value) => { if (b !== undefined) send(encode([1, b, value])); });
       } else if (type === 1) acks.get(a)?.resolve(b);
-      else if (type === 2) fire('signal', { from: a, payload: b });
+      else if (type === 2) fire(DIRECT, { from: a, data: b });
       else if (type === 8) acks.get(a)?.reject(new Error(b));
-      else if (type === 4) { stopped = true; giveUp('refused'); fire('refused'); }
+      else if (type === 4) { stopped = true; giveUp('refused'); fire(REFUSED); }
       else if (type === 5) saved(a, b, c, d);
       else if (type === 6) {
         const m = outbox.get(a);
@@ -207,5 +215,5 @@ export function connect(url, {
     };
   }
   open();
-  return socket;
+  return me;
 }

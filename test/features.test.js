@@ -7,34 +7,35 @@ const path = require('node:path');
 const { fork, execFile } = require('node:child_process');
 const { promisify } = require('node:util');
 const { once } = require('node:events');
-const { createServer } = require('../index.js');
-const { sqliteStore } = require('../store/sqlite.js');
-const { meshAdapter } = require('../adapter/mesh.js');
+const { startServer } = require('../index.js');
+const { saveToFile } = require('../save/file.js');
+const { linkServers } = require('../link/servers.js');
 
 const opts = { timeout: 20000 };
-const next = (s, name) => new Promise((resolve) => { const off = s.on(name, (d) => { off?.(); resolve(d); }); });
+const listen = (c, name, fn) => (typeof c[name] === 'function' ? c[name](fn) : c.on(name, fn));
+const next = (s, name) => new Promise((resolve) => { const off = listen(s, name, (d) => { off?.(); resolve(d); }); });
 const until = async (check) => { while (!check()) await new Promise((r) => setTimeout(r, 10)); };
-const collect = (c, name) => { const got = []; c.on(name, (d) => got.push(d)); return got; };
+const collect = (c, name) => { const got = []; listen(c, name, (d) => got.push(d)); return got; };
 const range = (n, from = 1) => Array.from({ length: n }, (_, i) => i + from);
 
-async function start(t, options = {}, onSocket = () => {}) {
-  const io = await createServer({ port: 0, host: '127.0.0.1', ...options });
-  t.after(() => io.close());
-  io.on('connection', (s) => {
-    s.on('join', (room, reply) => { s.join(room); reply('ok'); });
+async function start(t, options = {}, onPerson = () => {}) {
+  const app = await startServer({ port: 0, host: '127.0.0.1', ...options });
+  t.after(() => app.close());
+  app.onJoin((s) => {
+    s.on('join', (room, reply) => { s.enter(room); reply('ok'); });
     s.on('echo', (data, reply) => reply(data));
     s.on('fail', () => { throw new Error('expected by test'); });
-    onSocket(s);
+    onPerson(s);
   });
-  return io;
+  return app;
 }
 async function client(t, port, options, query = '') {
-  const { connect } = await import('../client/index.js');
-  const c = connect(`ws://127.0.0.1:${port}${query || '/'}`, options);
-  t.after(() => c.close());
+  const { join } = await import('../client/index.js');
+  const c = join(`ws://127.0.0.1:${port}${query || '/'}`, options);
+  t.after(() => c.leave());
   return c;
 }
-async function online(...args) { const c = await client(...args); await next(c, 'connect'); return c; }
+async function online(...args) { const c = await client(...args); await next(c, 'onJoin'); return c; }
 function tmp() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'archilles-'));
   // At exit, because Windows cannot delete a database that is still open.
@@ -57,143 +58,145 @@ async function proxy(t, port) {
   return p;
 }
 
-for (const transports of [['ws'], ['poll']]) {
-  test(`${transports}: events, replies both ways, binary and rooms`, opts, async (t) => {
+for (const ways of [['live'], ['http']]) {
+  test(`${ways}: events, replies both ways, binary and rooms`, opts, async (t) => {
     let server;
-    const io = await start(t, {}, (s) => { server = s; });
-    const c = await online(t, io.port, { transports });
+    const app = await start(t, {}, (s) => { server = s; });
+    const c = await online(t, app.port, { ways });
     c.on('question', (d, reply) => reply(d + 1));
-    assert.equal(await server.request('question', 41), 42);
-    assert.equal(await c.request('echo', 'héllo'), 'héllo');
+    assert.equal(await server.ask('question', 41), 42);
+    assert.equal(await c.ask('echo', 'héllo'), 'héllo');
     const bytes = Uint8Array.from(range(256, 0));
-    assert.deepEqual(new Uint8Array(await c.request('echo', bytes)), bytes);
-    await c.request('join', 'r');
+    assert.deepEqual(new Uint8Array(await c.ask('echo', bytes)), bytes);
+    await c.ask('join', 'r');
     const got = collect(c, 'm');
-    for (const i of range(200)) io.to('r').emit('m', i);
-    io.to('r').emit('m', bytes.buffer);
+    for (const i of range(200)) app.room('r').send('m', i);
+    app.room('r').send('m', bytes.buffer);
     await until(() => got.length === 201);
     assert.deepEqual(got.slice(0, 200), range(200));
     assert.deepEqual(new Uint8Array(got[200]), bytes);
-    const gone = next(server, 'disconnect');
-    c.close();
+    const gone = next(server, 'onLeave');
+    c.leave();
     await gone;
   });
 }
 
 test('falls back to polling when WebSocket is blocked', opts, async (t) => {
-  const io = await start(t);
+  const app = await start(t);
   class Blocked { constructor() { setTimeout(() => this.onclose()); } close() {} }
-  const c = await online(t, io.port, { WebSocketImpl: Blocked });
-  assert.equal(await c.request('echo', 1), 1);
+  const c = await online(t, app.port, { Connection: Blocked });
+  assert.equal(await c.ask('echo', 1), 1);
 });
 
 test('a short network drop loses nothing and keeps rooms', opts, async (t) => {
   let disconnects = 0;
-  const io = await start(t, { recoverMs: 5000 }, (s) => s.on('disconnect', () => disconnects++));
-  const p = await proxy(t, io.port);
+  const app = await start(t, { rememberMs: 5000 }, (s) => s.onLeave(() => disconnects++));
+  const p = await proxy(t, app.port);
   const c = await online(t, p.port);
   const id = c.id;
-  await c.request('join', 'r');
+  await c.ask('join', 'r');
   const got = collect(c, 'm');
-  for (const i of range(50)) io.to('r').emit('m', i); // may be lost in flight
-  const dropped = next(c, 'disconnect');
+  for (const i of range(50)) app.room('r').send('m', i); // may be lost in flight
+  const dropped = next(c, 'onDrop');
   p.cut();
-  for (const i of range(50, 51)) io.to('r').emit('m', i);
+  for (const i of range(50, 51)) app.room('r').send('m', i);
   await dropped;
-  c.emit('echo', 'queued while offline');
-  await next(c, 'connect');
-  await c.request('echo', 1);
-  assert.deepEqual([c.id, c.recovered, disconnects], [id, true, 0]);
+  c.send('echo', 'queued while offline');
+  await next(c, 'onJoin');
+  await c.ask('echo', 1);
+  assert.deepEqual([c.id, c.remembered, disconnects], [id, true, 0]);
   assert.deepEqual(got, range(100));
 });
 
 test('a long drop ends the session', opts, async (t) => {
   let gone;
   const ended = new Promise((r) => { gone = r; });
-  const io = await start(t, { recoverMs: 100 }, (s) => s.on('disconnect', gone));
-  const p = await proxy(t, io.port);
+  const app = await start(t, { rememberMs: 100 }, (s) => s.onLeave(gone));
+  const p = await proxy(t, app.port);
   const c = await online(t, p.port);
   const id = c.id;
   p.blocked = true;
   p.cut();
   await ended;
   p.blocked = false;
-  await next(c, 'connect');
-  assert.equal(c.recovered, false);
+  await next(c, 'onJoin');
+  assert.equal(c.remembered, false);
   assert.notEqual(c.id, id);
 });
 
 test('messages sent while offline go out after connecting, up to the limit', opts, async (t) => {
   const got = [];
-  const io = await start(t, {}, (s) => s.on('m', (d) => got.push(d)));
-  const c = await client(t, io.port, { queue: 2 });
-  assert.deepEqual([c.emit('m', 1), c.emit('m', 2), c.emit('m', 3)], [true, true, false]);
+  const app = await start(t, {}, (s) => s.on('m', (d) => got.push(d)));
+  const c = await client(t, app.port, { maxWaiting: 2 });
+  assert.deepEqual([c.send('m', 1), c.send('m', 2), c.send('m', 3)], [true, true, false]);
   await until(() => got.length === 2);
   assert.deepEqual(got, [1, 2]);
 });
 
 test('namespaces keep rooms apart and middleware can refuse', opts, async (t) => {
-  const io = await start(t);
-  const admin = io.of('/admin');
-  admin.use(async (s) => s.url.searchParams.get('key') === 'yes');
-  admin.on('connection', (s) => s.join('r'));
-  const main = await online(t, io.port);
-  await main.request('join', 'r');
-  const boss = await online(t, io.port, {}, '/admin?key=yes');
+  const app = await start(t);
+  const admin = app.area('/admin');
+  admin.check(async (s) => s.url.searchParams.get('key') === 'yes');
+  admin.onJoin((s) => s.enter('r'));
+  const main = await online(t, app.port);
+  await main.ask('join', 'r');
+  const boss = await online(t, app.port, {}, '/admin?key=yes');
   const [a, b] = [collect(main, 'm'), collect(boss, 'm')];
-  io.to('r').emit('m', 'main');
-  admin.to('r').emit('m', 'admin');
+  app.room('r').send('m', 'main');
+  admin.room('r').send('m', 'admin');
   await until(() => a.length && b.length);
   assert.deepEqual([a, b], [['main'], ['admin']]);
-  const bad = await client(t, io.port, {}, '/admin?key=no');
-  await next(bad, 'refused');
+  const bad = await client(t, app.port, {}, '/admin?key=no');
+  await next(bad, 'onRefused');
   assert.equal(bad.id, null);
+  app.area('/forgot').check(() => {}); // no answer is not a yes
+  await next(await client(t, app.port, {}, '/forgot'), 'onRefused');
 });
 
 test('saved messages: history in pages, live, no duplicates, permissions', opts, async (t) => {
-  const store = sqliteStore(tmp());
+  const store = saveToFile(tmp());
   t.after(() => store.close());
-  const authorizeStream = (s, stream, action) => stream === 'news' || (stream === 'readonly' && action === 'read');
-  const io = await start(t, { store, authorizeStream });
-  for (const i of range(250)) await io.append('news', i);
-  const c = await online(t, io.port);
+  const allowTopic = (s, stream, action) => stream === 'news' || (stream === 'readonly' && action === 'read');
+  const app = await start(t, { save: store, allowTopic });
+  for (const i of range(250)) await app.save('news', i);
+  const c = await online(t, app.port);
   const got = [];
-  c.subscribe('news', (d, seq) => got.push([d, seq]), { after: 10 });
+  c.follow('news', (d, seq) => got.push([d, seq]), { after: 10 });
   await until(() => got.length === 240);
-  assert.equal(await c.publish('news', 251, { id: 'same' }), 251);
-  assert.equal(await c.publish('news', 251, { id: 'same' }), 251);
-  await io.append('news', 252);
+  assert.equal(await c.save('news', 251, { id: 'same' }), 251);
+  assert.equal(await c.save('news', 251, { id: 'same' }), 251);
+  await app.save('news', 252);
   await until(() => got.length >= 242);
-  await c.request('echo', 1);
+  await c.ask('echo', 1);
   assert.deepEqual(got, range(242, 11).map((i) => [i, i]));
-  await assert.rejects(c.publish('readonly', 1), /refused/);
-  const refused = next(c, 'refused');
-  c.subscribe('secret', () => assert.fail('must not deliver'));
+  await assert.rejects(c.save('readonly', 1), /refused/);
+  const refused = next(c, 'onRefused');
+  c.follow('secret', () => assert.fail('must not deliver'));
   assert.equal(await refused, 'secret');
 });
 
 test('pruning old saved messages does not break readers or numbering', opts, async (t) => {
-  const store = sqliteStore(tmp());
+  const store = saveToFile(tmp());
   t.after(() => store.close());
-  const io = await start(t, { store, authorizeStream: () => true });
-  for (const i of range(20)) await io.append('s', i);
-  store.prune('s', 5);
-  const c = await online(t, io.port);
+  const app = await start(t, { save: store, allowTopic: () => true });
+  for (const i of range(20)) await app.save('s', i);
+  store.keepNewest('s', 5);
+  const c = await online(t, app.port);
   const got = [];
-  c.subscribe('s', (d) => got.push(d), { after: 3 });
+  c.follow('s', (d) => got.push(d), { after: 3 });
   await until(() => got.length === 5);
-  assert.equal(await io.append('s', 21), 21);
+  assert.equal(await app.save('s', 21), 21);
   await until(() => got.length === 6);
   assert.deepEqual(got, range(6, 16));
 });
 
 test('publishing many messages at once stays under the rate limit', opts, async (t) => {
-  const store = sqliteStore(tmp());
+  const store = saveToFile(tmp());
   t.after(() => store.close());
-  const io = await start(t, { store, authorizeStream: () => true });
-  const c = await online(t, io.port);
+  const app = await start(t, { save: store, allowTopic: () => true });
+  const c = await online(t, app.port);
   const { id } = c;
-  assert.deepEqual(await Promise.all(range(150).map((i) => c.publish('s', i))), range(150));
+  assert.deepEqual(await Promise.all(range(150).map((i) => c.save('s', i))), range(150));
   assert.equal(c.id, id, 'hit the rate limit');
 });
 
@@ -208,48 +211,48 @@ test('saved messages survive kill -9 in the middle of sending', opts, async (t) 
   const first = await run(0);
   const [a, b] = [await online(t, first.port), await online(t, first.port)];
   const got = [];
-  b.subscribe('s', (d) => got.push(d));
-  const sent = range(100).map((i) => a.publish('s', i));
+  b.follow('s', (d) => got.push(d));
+  const sent = range(100).map((i) => a.save('s', i));
   await sent[30];
   first.child.kill('SIGKILL');
-  await next(b, 'disconnect');
+  await next(b, 'onDrop');
   await run(first.port);
   await Promise.all(sent);
   await until(() => got.length >= 100);
-  await b.request('echo', 1);
+  await b.ask('echo', 1);
   assert.deepEqual([...got].sort((x, y) => x - y), range(100));
 });
 
 // Set ARCHILLES_CLIENTS to run other-language clients, e.g. '{"python":["python3","test/clients/conformance.py"]}'
 for (const [name, [command, ...args]] of Object.entries(JSON.parse(process.env.ARCHILLES_CLIENTS ?? '{}'))) {
   test(`${name} client`, { timeout: 30000 }, async (t) => {
-    const store = sqliteStore(tmp());
+    const store = saveToFile(tmp());
     t.after(() => store.close());
     let p;
-    const io = await start(t, { recoverMs: 5000, store, authorizeStream: () => true }, (s) => {
-      s.on('ask me', async (_, reply) => reply(await s.request('question', 41)));
-      s.on('cut', () => { p.cut(); for (const i of range(10)) s.emit('m', i); });
+    const app = await start(t, { rememberMs: 5000, save: store, allowTopic: () => true }, (s) => {
+      s.on('ask me', async (_, reply) => reply(await s.ask('question', 41)));
+      s.on('cut', () => { p.cut(); for (const i of range(10)) s.send('m', i); });
     });
-    p = await proxy(t, io.port);
+    p = await proxy(t, app.port);
     const { stdout } = await promisify(execFile)(command, [...args, `ws://127.0.0.1:${p.port}/`]);
     assert.match(stdout, /conformance ok/);
   });
 }
 
 async function twoServers(t, adapters, options) {
-  const [x, y] = await Promise.all(adapters.map((adapter, i) => start(t, { adapter, ...options[i] })));
+  const [x, y] = await Promise.all(adapters.map((adapter, i) => start(t, { link: adapter, ...options[i] })));
   const [a, b] = await Promise.all([online(t, x.port), online(t, y.port)]);
-  await Promise.all([a.request('join', 'r'), b.request('join', 'r')]);
+  await Promise.all([a.ask('join', 'r'), b.ask('join', 'r')]);
   const [ga, gb] = [collect(a, 'm'), collect(b, 'm')];
-  await until(() => { x.to('r').emit('m', 'warm up'); return gb.length; });
-  await until(() => { y.to('r').emit('m', 'warm up'); return ga.includes('warm up') && ga.length > gb.length - 5; });
-  x.to('r').emit('m', Uint8Array.of(1, 2));
+  await until(() => { x.room('r').send('m', 'warm up'); return gb.length; });
+  await until(() => { y.room('r').send('m', 'warm up'); return ga.includes('warm up') && ga.length > gb.length - 5; });
+  x.room('r').send('m', Uint8Array.of(1, 2));
   await until(() => gb.at(-1)?.length === 2 && gb.at(-1)[1] === 2);
-  a.signal(b.id, { candidate: 1 });
-  assert.deepEqual(await next(b, 'signal'), { from: a.id, payload: { candidate: 1 } });
+  a.sendTo(b.id, { candidate: 1 });
+  assert.deepEqual(await next(b, 'onDirect'), { from: a.id, data: { candidate: 1 } });
   const got = [];
-  b.subscribe('s', (d) => got.push(d));
-  await Promise.all(range(20).map((i) => a.publish('s', i)));
+  b.follow('s', (d) => got.push(d));
+  await Promise.all(range(20).map((i) => a.save('s', i)));
   await until(() => got.length === 20);
   assert.deepEqual([...got].sort((p, q) => p - q), range(20));
 }
@@ -258,26 +261,26 @@ test('two servers linked directly share rooms, signals and saved messages', opts
   const free = () => new Promise((r) => { const s = net.createServer().listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => r(port)); }); });
   const ports = [await free(), await free()];
   const file = tmp();
-  const stores = [sqliteStore(file), sqliteStore(file)];
+  const stores = [saveToFile(file), saveToFile(file)];
   t.after(() => stores.forEach((s) => s.close()));
-  const adapters = await Promise.all([0, 1].map((i) => meshAdapter({
-    port: ports[i], host: '127.0.0.1', peers: [`ws://127.0.0.1:${ports[1 - i]}`], secret: 'test only',
+  const adapters = await Promise.all([0, 1].map((i) => linkServers({
+    port: ports[i], host: '127.0.0.1', servers: [`ws://127.0.0.1:${ports[1 - i]}`], secret: 'test only',
   })));
-  await twoServers(t, adapters, stores.map((store) => ({ store, authorizeStream: () => true })));
+  await twoServers(t, adapters, stores.map((store) => ({ save: store, allowTopic: () => true })));
 });
 
 test('two servers linked through Redis', { ...opts, skip: !process.env.REDIS_URL && 'set REDIS_URL' }, async (t) => {
   const { createClient } = require('redis');
-  const { redisAdapter } = require('../adapter/redis.js');
-  const { redisStore } = require('../store/redis.js');
+  const { linkWithRedis } = require('../link/redis.js');
+  const { saveToRedis } = require('../save/redis.js');
   const prefix = `archilles-test-${process.pid}`;
   const make = async () => { const c = createClient({ url: process.env.REDIS_URL }); await c.connect(); t.after(() => c.destroy()); return c; };
   const clients = await Promise.all([make(), make(), make(), make()]);
-  const store = redisStore(clients[0], prefix);
+  const store = saveToRedis(clients[0], prefix);
   const again = [await store.append('x', 'id', 1), await store.append('x', 'id', 1), await store.append('x', 'id2', 2)];
   assert.deepEqual(again, [1, 1, 2]);
   assert.deepEqual(await store.read('x', 1, 10), [[2, 2]]);
-  await twoServers(t, [redisAdapter(clients[0], clients[1], prefix), redisAdapter(clients[2], clients[3], prefix)],
-    [0, 1].map(() => ({ store, authorizeStream: () => true })));
+  await twoServers(t, [linkWithRedis(clients[0], clients[1], prefix), linkWithRedis(clients[2], clients[3], prefix)],
+    [0, 1].map(() => ({ save: store, allowTopic: () => true })));
   await clients[0].del(['x', 's'].flatMap((s) => [`${prefix}:{${s}}:log`, `${prefix}:{${s}}:ids`]));
 });

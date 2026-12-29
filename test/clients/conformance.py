@@ -10,40 +10,40 @@ from archilles import Archilles, _Poll  # noqa: E402
 
 async def main():
     polling = sys.argv[1] == "poll"
-    c = Archilles(sys.argv[-1], transports=("poll",) if polling else ("ws",))
+    c = Archilles(sys.argv[-1], ways=("http",) if polling else ("live",))
     c.on("question", lambda d: d + 1)
-    assert c.emit("echo", "queued before connecting")
-    await c.connected()
-    assert await c.request("echo", {"a": ["é", None]}) == {"a": ["é", None]}
-    assert await c.request("echo", bytes(range(256))) == bytes(range(256))
-    assert await c.request("ask me") == 42
-    for bad, error in ((c.request("fail"), RuntimeError), (c.publish("s", "x" * 70000), ValueError)):
+    assert c.send("echo", "queued before connecting")
+    await c.joined()
+    assert await c.ask("echo", {"a": ["é", None]}) == {"a": ["é", None]}
+    assert await c.ask("echo", bytes(range(256))) == bytes(range(256))
+    assert await c.ask("ask me") == 42
+    for bad, error in ((c.ask("fail"), RuntimeError), (c.save("s", "x" * 70000), ValueError)):
         try:
             await bad
         except error:
             continue
         raise AssertionError(f"expected {error}")
-    same = await asyncio.gather(*(c.publish("same", 1, id="x") for _ in range(2)), return_exceptions=True)
+    same = await asyncio.gather(*(c.save("same", 1, id="x") for _ in range(2)), return_exceptions=True)
     assert same[0] == 1 and isinstance(same[1], ValueError), same
     saved = []
-    c.subscribe("s", lambda d, seq: saved.append((d, seq)))
-    assert await asyncio.gather(*(c.publish("s", i, id=str(i)) for i in range(1, 21))) == list(range(1, 21))
+    c.follow("s", lambda d, seq: saved.append((d, seq)))
+    assert await asyncio.gather(*(c.save("s", i, id=str(i)) for i in range(1, 21))) == list(range(1, 21))
     if polling:
-        await c.request("echo", 1)
+        await c.ask("echo", 1)
         assert saved == [(i, i) for i in range(1, 21)], saved
-        return await c.close()
+        return await c.leave()
     live, back = [], asyncio.Event()
     c.on("m", live.append)
-    c.on("connect", back.set)
+    c.on_join(back.set)
     first = c.id
-    c.emit("cut")
+    c.send("cut")
     await back.wait()
-    assert (c.recovered, c.id) == (True, first)
-    assert await c.publish("s", 21) == 21
-    assert await c.request("echo", 1) == 1
+    assert (c.remembered, c.id) == (True, first)
+    assert await c.save("s", 21) == 21
+    assert await c.ask("echo", 1) == 1
     assert live == list(range(1, 11)), live
     assert saved == [(i, i) for i in range(1, 22)], saved
-    await c.close()
+    await c.leave()
 
 
 class ErrorPage(http.server.BaseHTTPRequestHandler):
@@ -66,16 +66,16 @@ async def polling():
     # A proxy's error page is a failed attempt, not the end of the client.
     with http.server.HTTPServer(("127.0.0.1", 0), ErrorPage) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
-        c = Archilles(f"ws://127.0.0.1:{server.server_port}/", transports=("poll",))
+        c = Archilles(f"ws://127.0.0.1:{server.server_port}/", ways=("http",))
         while ErrorPage.hits < 2:
             await asyncio.sleep(0.05)
-        await c.close()
+        await c.leave()
         server.shutdown()
     # Many clients in one program must not wait for each other's threads.
-    many = [Archilles(sys.argv[-1], transports=("poll",)) for _ in range(40)]
-    await asyncio.gather(*(c.connected() for c in many))
-    assert await asyncio.gather(*(c.request("echo", 1) for c in many)) == [1] * 40
-    await asyncio.gather(*(c.close() for c in many))
+    many = [Archilles(sys.argv[-1], ways=("http",)) for _ in range(40)]
+    await asyncio.gather(*(c.joined() for c in many))
+    assert await asyncio.gather(*(c.ask("echo", 1) for c in many)) == [1] * 40
+    await asyncio.gather(*(c.leave() for c in many))
 
 
 asyncio.run(asyncio.wait_for(main(), 15))

@@ -1,4 +1,6 @@
-# Archilles protocol, version 0.2
+# Archilles protocol, version 0.3
+
+For people who write their own client. To use Archilles you do not need this page.
 
 Archilles speaks standard WebSocket (RFC 6455). Any WebSocket client can connect: there is no extra handshake and no required header. This is a complete browser client:
 
@@ -18,15 +20,15 @@ Every text message is a JSON array. If the first item is a string, it is an even
 | `["name", data, ackId]` | both | An event that wants a reply |
 | `[0, id, token, resumed, limit]` | server | You are connected. `limit` is the allowed messages per second. `token` ends with `-` and the largest message you may send, in bytes |
 | `[1, ackId, value]` | both | The reply to `ackId` |
-| `[2, target, payload]` | client | WebRTC signal to a client that shares a room |
-| `[2, from, payload]` | server | WebRTC signal |
+| `[2, target, data]` | client | A direct message to a client that shares a room. Calls use it too |
+| `[2, from, data]` | server | A direct message |
 | `[3]` | client | Are you there? The server answers `[3]` |
 | `[4]` | server | Refused. Do not reconnect with the same credentials |
-| `[5, stream, after]` | client | Send saved messages after number `after`, then live ones |
-| `[5, stream, prev, [[seq, data], ...], more]` | server | Saved messages. `prev` null means not allowed |
-| `[6, stream, id, data]` | client | Save this message |
+| `[5, topic, after]` | client | Send saved messages after number `after`, then live ones |
+| `[5, topic, prev, [[seq, data], ...], more]` | server | Saved messages. `prev` null means not allowed |
+| `[6, topic, id, data]` | client | Save this message |
 | `[6, id, seq]` | server | Saved as number `seq`. `seq` null means not allowed |
-| `[7, stream]` | client | Stop sending this stream |
+| `[7, topic]` | client | Stop sending this topic |
 | `[8, ackId, reason]` | server | The handler for `ackId` failed |
 
 Ignore numbers you do not know.
@@ -39,18 +41,18 @@ An event or reply whose data is bytes is a binary WebSocket message: a 4-byte bi
 
 ## Saved messages
 
-Numbers in a stream start at 1. Keep the last number you handled:
+Numbers in a topic start at 1. Keep the last number you handled:
 
-- If `prev` is greater than your last number, you missed something. Send `[5, stream, last]`.
+- If `prev` is greater than your last number, you missed something. Send `[5, topic, last]`.
 - Otherwise handle the rows with a greater number and ignore the rest.
-- If `more` is true, send `[5, stream, last]` for the next page.
-- After reconnecting, and about once a minute, send `[5, stream, last]`.
+- If `more` is true, send `[5, topic, last]` for the next page.
+- After reconnecting, and about once a minute, send `[5, topic, last]`.
 
 When saving, choose a random `id` and repeat the same message until `[6, id, ...]` arrives. A repeated id is never saved twice. Do not send a message larger than the size at the end of `token`: the server hangs up, and would again after every retry.
 
 ## Resuming after a dropped connection
 
-This works when the server sets `recoverMs`. Count every message from the server, including the first `[0, ...]`. Reconnect with `_oxi=<token>.<count>` added to the query string. If the reply is `[0, id, token, true, limit]`, you keep your id and rooms, missed messages follow, and this one message is not counted. If `resumed` is false, it is a new session: start again from a count of 1.
+This works when the server sets `rememberMs`. Count every message from the server, including the first `[0, ...]`. Reconnect with `_oxi=<token>.<count>` added to the query string. If the reply is `[0, id, token, true, limit]`, you keep your id and rooms, missed messages follow, and this one message is not counted. If `resumed` is false, it is a new session: start again from a count of 1.
 
 ## HTTP fallback
 
