@@ -11,7 +11,7 @@ Everything a live app needs between its servers and its users: chat, notificatio
 - **Clients** for JavaScript, Python, Go, PHP, Ruby and Swift. It is plain WebSocket, so [any other client can connect too](PROTOCOL.md)
 - **For operations**: graceful shutdown, health check, statistics and limits
 
-**Status:** version 0.2, with no known production use yet. It is not wire-compatible with Socket.IO.
+**Status:** version 0.3, with no known production use yet. It is not wire-compatible with Socket.IO.
 
 ## Install
 
@@ -20,19 +20,19 @@ The server runs on Node 22.13 or newer. Prebuilt for macOS (arm64, x64), Linux w
 **JavaScript and TypeScript**, server and client:
 
 ```bash
-npm install https://github.com/Ibeneme/archilles/releases/download/v0.2.0/archilles-0.2.0.tgz
+npm install archilles
 ```
 
 **Python** 3.10 or newer:
 
 ```bash
-pip install "git+https://github.com/Ibeneme/archilles@v0.2.0#subdirectory=clients/python"
+pip install "git+https://github.com/Ibeneme/archilles@v0.3.0#subdirectory=clients/python"
 ```
 
 **Go** 1.23 or newer:
 
 ```bash
-go get github.com/Ibeneme/archilles/clients/go@v0.2.0
+go get github.com/Ibeneme/archilles/clients/go@v0.3.0
 ```
 
 **PHP** 8.1 or newer:
@@ -45,10 +45,10 @@ composer require ibeneme/archilles:^0.2
 **Ruby and Rails**, Ruby 3.1 or newer, in your Gemfile:
 
 ```ruby
-gem "archilles", git: "https://github.com/Ibeneme/archilles", tag: "v0.2.0", glob: "clients/ruby/*.gemspec"
+gem "archilles", git: "https://github.com/Ibeneme/archilles", tag: "v0.3.0", glob: "clients/ruby/*.gemspec"
 ```
 
-**Swift** (iOS 15, macOS 12): add the package `https://github.com/Ibeneme/archilles`, version 0.2.0.
+**Swift** (iOS 15, macOS 12): add the package `https://github.com/Ibeneme/archilles`, version 0.3.0.
 
 | Client | WebSocket | Reconnect | HTTP fallback | Recovery | Saved messages |
 |---|---|---|---|---|---|
@@ -278,9 +278,9 @@ The example is a chat at http://127.0.0.1:8080. Open it in two tabs.
 
 ## Benchmark
 
-This version against 0.2.0, on an Apple M1 with Node 22. The test clients ran on the same machine:
+Version 0.3.0 against 0.2.0, on an Apple M1 with Node 22. The test clients ran on the same machine:
 
-| Test | 0.2.0 | Now |
+| Test | 0.2.0 | 0.3.0 |
 |---|---|---|
 | 200 clients send 100-character messages and get them back, median of 3 | 429,000 msg/s | 910,000 msg/s |
 | Linked server restarts: until the others receive its messages | about 9 s | about 0.001 s |

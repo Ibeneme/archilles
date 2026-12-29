@@ -1,6 +1,6 @@
 {
   "name": "archilles",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Real-time library on a Rust core: rooms, presence, saved messages, linked servers and WebRTC signaling over plain WebSocket, with a JavaScript API",
   "license": "MIT",
   "main": "index.js",
