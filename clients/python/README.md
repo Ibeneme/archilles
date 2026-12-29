@@ -4,15 +4,15 @@ Asyncio client for [Archilles](https://github.com/Ibeneme/archilles) real-time s
 
 ```python
 import asyncio
-from archilles import Archilles
+from archilles import join
 
 async def main():
-    socket = Archilles("wss://example.com/?token=YOUR_TOKEN")
-    socket.on("chat", print)
-    await socket.connected()
-    await socket.request("join", "lobby")
+    me = join("wss://example.com/?token=YOUR_TOKEN")
+    me.on("chat", print)
+    await me.joined()
+    await me.ask("enter", "lobby")
     await asyncio.sleep(60)
-    await socket.close()
+    await me.leave()
 
 asyncio.run(main())
 ```

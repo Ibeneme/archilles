@@ -106,10 +106,10 @@ class _Poll:
 class Archilles:
     """Create it inside a running event loop. It connects and reconnects on its own."""
 
-    def __init__(self, url, queue=64, transports=("ws", "poll")):
+    def __init__(self, url, max_waiting=64, ways=("live", "http")):
         self.id = None
-        self.recovered = False
-        self._url, self._queue, self._transports = url, queue, transports
+        self.remembered = False  # True when the last reconnect kept rooms and missed messages
+        self._url, self._max_waiting, self._ways = url, max_waiting, ways
         self._handlers, self._acks, self._streams, self._outbox = {}, {}, {}, {}
         self._waiting, self._next_ack, self._ws = [], 1, None
         self._token, self._received, self._limit, self._max = None, 0, 100, 0
@@ -122,14 +122,32 @@ class Archilles:
         """fn(data) may be async. What it returns is the reply if the server asked for one."""
         self._handlers.setdefault(name, []).append(fn)
 
-    async def connected(self):
+    # The keys below are tuples, so no message from the server can look like one of them.
+    def on_join(self, fn):
+        """Runs when connected, also after every reconnect."""
+        self.on(("join",), fn)
+
+    def on_drop(self, fn):
+        """Runs when the connection drops. It reconnects on its own."""
+        self.on(("drop",), fn)
+
+    def on_refused(self, fn):
+        """Runs fn(topic) when the server says no. topic is None when it refused the whole client."""
+        self.on(("refused",), fn)
+
+    def on_direct(self, fn):
+        """Runs fn({"from": id, "data": data}) for a message from one person in the same room."""
+        self.on(("direct",), fn)
+
+    async def joined(self):
         await self._online.wait()
 
-    def emit(self, name, data=None):
-        """Queued while offline. Returns False if the queue is full."""
+    def send(self, name, data=None):
+        """Waits while offline. Returns False if too many are waiting."""
         return self._send(_encode([name, data]))
 
-    async def request(self, name, data=None, timeout=5):
+    async def ask(self, name, data=None, timeout=5):
+        """Sends a message and returns the answer."""
         ack_id, self._next_ack = self._next_ack, self._next_ack + 1
         future = self._acks[ack_id] = asyncio.get_running_loop().create_future()
         try:
@@ -139,25 +157,25 @@ class Archilles:
         finally:
             self._acks.pop(ack_id, None)
 
-    def subscribe(self, stream, fn, after=0):
+    def follow(self, stream, fn, after=0):
         """Calls fn(data, seq) for saved messages after `after`, then for live ones."""
         if stream in self._streams:
-            raise ValueError(f"already subscribed to {stream}")
+            raise ValueError(f"already following {stream}")
         self._streams[stream] = {"last": after, "seen": after, "syncing": False, "fn": fn}
         if self.id:
             self._sync(stream)
 
-    def unsubscribe(self, stream):
+    def unfollow(self, stream):
         if self._streams.pop(stream, None) and self.id:
             self._writes.put_nowait(_encode([7, stream]))
 
-    async def publish(self, stream, data=None, id=None):
+    async def save(self, stream, data=None, id=None):
         """Returns the message number once the server has saved it. Retries until then."""
         id = id or str(uuid.uuid4())
         if self._ended:
             raise self._ended
         if id in self._outbox:
-            raise ValueError(f"{id} is already being published")
+            raise ValueError(f"{id} is already being saved")
         future = asyncio.get_running_loop().create_future()
         self._outbox[id] = [json.dumps([6, stream, id, data]), 0, future]
         self._more.set()
@@ -166,7 +184,7 @@ class Archilles:
         finally:
             self._outbox.pop(id, None)
 
-    async def close(self):
+    async def leave(self):
         self._main.cancel()
         await asyncio.gather(self._main, return_exceptions=True)
         self._give_up(ConnectionError("closed"))
@@ -180,7 +198,7 @@ class Archilles:
     def _send(self, raw):
         if self.id:
             self._writes.put_nowait(raw)
-        elif len(self._waiting) < self._queue:
+        elif len(self._waiting) < self._max_waiting:
             self._waiting.append(raw)
         else:
             return False
@@ -224,7 +242,7 @@ class Archilles:
     async def _run(self):
         retry = pick = 0
         while True:
-            polling = self._transports[pick % len(self._transports)] == "poll"
+            polling = self._ways[pick % len(self._ways)] == "http"
             pick += 1  # never got through: try the other way
             jobs = []
             try:
@@ -241,7 +259,7 @@ class Archilles:
                             jobs = [asyncio.create_task(job()) for job in (self._write, self._pump, self._resync)]
                         elif msg[0] == 4:
                             self._give_up(PermissionError("refused"))
-                            return self._fire("refused", None)
+                            return self._fire(("refused",), None)
                         else:
                             self._received += 1
                             self._receive(msg)
@@ -254,16 +272,16 @@ class Archilles:
                 if self.id:
                     self.id = None
                     self._online.clear()
-                    self._fire("disconnect")
+                    self._fire(("drop",))
             await asyncio.sleep(min(10, 0.25 * 2 ** min(retry, 6)) * random.uniform(0.5, 1))
             retry += 1
 
     def _hello(self, msg):
-        self.id, self._token, self.recovered, self._limit = msg[1:5]
+        self.id, self._token, self.remembered, self._limit = msg[1:5]
         self._max = int(self._token.partition("-")[2] or 0)
-        if not self.recovered:
+        if not self.remembered:
             self._received = 1
-        self._fire("connect")  # first, so handlers can rejoin rooms before queued messages go out
+        self._fire(("join",))  # first, so handlers can rejoin rooms before queued messages go out
         for raw in self._waiting:
             self._writes.put_nowait(raw)
         self._waiting = []
@@ -284,7 +302,7 @@ class Archilles:
             if future and not future.done():
                 future.set_exception(RuntimeError(msg[2]))
         elif kind == 2:
-            self._fire("signal", {"from": msg[1], "payload": msg[2]})
+            self._fire(("direct",), {"from": msg[1], "data": msg[2]})
         elif kind == 5:
             self._saved(*msg[1:])
         elif kind == 6 and msg[1] in self._outbox:
@@ -306,7 +324,7 @@ class Archilles:
             return
         if prev is None:
             del self._streams[stream]
-            return self._fire("refused", stream)
+            return self._fire(("refused",), stream)
         if rows:
             s["seen"] = max(s["seen"], rows[-1][0])
         if prev > s["last"]:  # something is missing
@@ -356,3 +374,6 @@ class Archilles:
                     await asyncio.wait_for(self._more.wait(), 1)
                 except asyncio.TimeoutError:
                     pass
+
+
+join = Archilles  # me = join("wss://example.com")

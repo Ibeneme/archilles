@@ -16,7 +16,7 @@ public final class Archilles: @unchecked Sendable {
 
     // Everything below is only touched on `q`.
     private let q = DispatchQueue(label: "archilles")
-    private let url: URL, queue: Int
+    private let url: URL, maxWaiting: Int
     private var handlers: [String: [(Any, @escaping Reply) -> Void]] = [:]
     private var acks: [Int: (Result<Any, Error>) -> Void] = [:]
     private var streams: [String: Stream] = [:]
@@ -26,56 +26,67 @@ public final class Archilles: @unchecked Sendable {
     private var currentId: String?, wasRecovered = false, token: String?
     private var received = 0, nextAck = 1, retry = 0, gap = 0.02, maxBytes = Int.max, stopped = false, pumping = false
 
-    public init(_ url: URL, queue: Int = 64) {
+    public init(_ url: URL, maxWaiting: Int = 64) {
         self.url = url
-        self.queue = queue
+        self.maxWaiting = maxWaiting
         q.async { self.open() }
     }
 
     /// nil while offline.
     public var id: String? { q.sync { currentId } }
     /// True when the last reconnect kept rooms and missed messages.
-    public var recovered: Bool { q.sync { wasRecovered } }
+    public var remembered: Bool { q.sync { wasRecovered } }
 
     public func on(_ name: String, _ fn: @escaping (Any, @escaping Reply) -> Void) {
         q.sync { handlers[name, default: []].append(fn) }
     }
 
-    /// Queued while offline. Returns false if the queue is full or the data is not JSON, such as Double.nan.
-    @discardableResult public func emit(_ name: String, _ data: Any? = nil) -> Bool {
-        guard let raw = Self.encode([name, data ?? NSNull()]) else { return false }
-        return q.sync { send(raw) }
+    /// Runs when connected, also after every reconnect.
+    public func onJoin(_ fn: @escaping () -> Void) { on("\0join") { _, _ in fn() } }
+    /// Runs when the connection drops. It reconnects on its own.
+    public func onDrop(_ fn: @escaping () -> Void) { on("\0drop") { _, _ in fn() } }
+    /// Runs when the server says no. The topic is nil when it refused the whole client.
+    public func onRefused(_ fn: @escaping (String?) -> Void) { on("\0refused") { topic, _ in fn(topic as? String) } }
+    /// Runs for a message from one person in the same room.
+    public func onDirect(_ fn: @escaping (_ from: String, _ data: Any) -> Void) {
+        on("\0direct") { d, _ in if let m = d as? [String: Any], let from = m["from"] as? String { fn(from, m["data"] ?? NSNull()) } }
     }
 
-    public func request(_ name: String, _ data: Any? = nil, timeout: Double = 5) async throws -> Any {
+    /// Waits while offline. Returns false if too many are waiting or the data is not JSON, such as Double.nan.
+    @discardableResult public func send(_ name: String, _ data: Any? = nil) -> Bool {
+        guard let raw = Self.encode([name, data ?? NSNull()]) else { return false }
+        return q.sync { sendOrWait(raw) }
+    }
+
+    public func ask(_ name: String, _ data: Any? = nil, timeout: Double = 5) async throws -> Any {
         try await withCheckedThrowingContinuation { done in
             q.async {
                 let ack = self.nextAck
                 self.nextAck += 1
                 guard let raw = Self.encode([name, data ?? NSNull(), ack]) else { return done.resume(throwing: ArchillesError.notJSON) }
                 self.acks[ack] = { self.acks[ack] = nil; done.resume(with: $0) }
-                if !self.send(raw) { self.acks[ack]?(.failure(ArchillesError.offline)) }
+                if !self.sendOrWait(raw) { self.acks[ack]?(.failure(ArchillesError.offline)) }
                 self.q.asyncAfter(deadline: .now() + timeout) { self.acks[ack]?(.failure(ArchillesError.timeout)) }
             }
         }
     }
 
-    /// Calls fn(data, number) for saved messages after `after`, then for live ones. One subscription per stream.
-    public func subscribe(_ stream: String, after: Int = 0, _ fn: @escaping (Any, Int) -> Void) {
+    /// Calls fn(data, number) for saved messages after `after`, then for live ones. Follow each topic once.
+    public func follow(_ stream: String, after: Int = 0, _ fn: @escaping (Any, Int) -> Void) {
         q.async {
             self.streams[stream] = Stream(after, fn)
             if self.currentId != nil { self.sync(stream) }
         }
     }
 
-    public func unsubscribe(_ stream: String) {
+    public func unfollow(_ stream: String) {
         q.async {
             if self.streams.removeValue(forKey: stream) != nil, self.currentId != nil { self.write(Self.encode([7, stream])!) }
         }
     }
 
     /// Returns the message number once the server has saved it. Retries until then.
-    @discardableResult public func publish(_ stream: String, _ data: Any, id: String = UUID().uuidString) async throws -> Int {
+    @discardableResult public func save(_ stream: String, _ data: Any, id: String = UUID().uuidString) async throws -> Int {
         try await withCheckedThrowingContinuation { done in
             q.async {
                 if self.stopped { return done.resume(throwing: ArchillesError.closed) }
@@ -88,7 +99,7 @@ public final class Archilles: @unchecked Sendable {
         }
     }
 
-    public func close() {
+    public func leave() {
         q.async {
             self.stopped = true
             self.task?.cancel(with: .normalClosure, reason: nil)
@@ -104,8 +115,8 @@ public final class Archilles: @unchecked Sendable {
         for ack in Array(acks.values) { ack(.failure(error)) }
     }
 
-    private func send(_ raw: URLSessionWebSocketTask.Message) -> Bool {
-        if currentId != nil { write(raw) } else if !stopped, waiting.count < queue { waiting.append(raw) } else { return false }
+    private func sendOrWait(_ raw: URLSessionWebSocketTask.Message) -> Bool {
+        if currentId != nil { write(raw) } else if !stopped, waiting.count < maxWaiting { waiting.append(raw) } else { return false }
         return true
     }
     private func write(_ raw: URLSessionWebSocketTask.Message) { task?.send(raw) { _ in } }
@@ -143,7 +154,7 @@ public final class Archilles: @unchecked Sendable {
         guard mine === task else { return }
         task = nil
         mine.cancel()
-        if currentId != nil { currentId = nil; fire("disconnect") }
+        if currentId != nil { currentId = nil; fire("\0drop") }
         let wait = min(10, 0.25 * pow(2, Double(min(retry, 6)))) * Double.random(in: 0.5...1)
         retry += 1
         q.asyncAfter(deadline: .now() + wait) { self.open() }
@@ -175,7 +186,7 @@ public final class Archilles: @unchecked Sendable {
                 self.q.async {
                     if replied { return }
                     replied = true
-                    if let raw = Self.encode([1, ack!, value ?? NSNull()]) { _ = self.send(raw) } else { print("[archilles] reply is not JSON") }
+                    if let raw = Self.encode([1, ack!, value ?? NSNull()]) { _ = self.sendOrWait(raw) } else { print("[archilles] reply is not JSON") }
                 }
             }
         }
@@ -189,7 +200,7 @@ public final class Archilles: @unchecked Sendable {
             retry = 0
             currentId = msg[1] as? String
             // Handlers run first on the main queue, so they can rejoin rooms before queued messages go out.
-            fire("connect")
+            fire("\0join")
             DispatchQueue.main.async {
                 self.q.async {
                     guard mine === self.task else { return }
@@ -207,8 +218,8 @@ public final class Archilles: @unchecked Sendable {
         switch kind {
         case 1: if let ack = msg[1] as? Int { acks[ack]?(.success(msg.count > 2 ? msg[2] : NSNull())) }
         case 8: if let ack = msg[1] as? Int { acks[ack]?(.failure(ArchillesError.failed)) }
-        case 2: fire("signal", ["from": msg[1], "payload": msg[2]])
-        case 4: stopped = true; giveUp(.refused); fire("refused")
+        case 2: fire("\0direct", ["from": msg[1], "data": msg[2]])
+        case 4: stopped = true; giveUp(.refused); fire("\0refused")
         case 5: saved(msg)
         case 6:
             guard let id = msg[1] as? String, let item = outbox.removeValue(forKey: id) else { return }
@@ -228,7 +239,7 @@ public final class Archilles: @unchecked Sendable {
         guard let name = msg[1] as? String, let s = streams[name] else { return }
         guard let prev = msg[2] as? Int, let rows = msg[3] as? [[Any]] else {
             streams[name] = nil
-            return fire("refused", name)
+            return fire("\0refused", name)
         }
         if let newest = rows.last?[0] as? Int { s.seen = max(s.seen, newest) }
         if prev > s.last { if !s.syncing { sync(name) }; return } // something is missing

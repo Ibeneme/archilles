@@ -1,17 +1,17 @@
 {
   "name": "archilles",
   "version": "0.3.0",
-  "description": "Real-time library on a Rust core: rooms, presence, saved messages, linked servers and WebRTC signaling over plain WebSocket, with a JavaScript API",
+  "description": "Live chat, rooms, presence, saved messages and calls for your app, in plain words. Fast Rust core, easy JavaScript",
   "license": "MIT",
   "main": "index.js",
   "exports": {
     ".": "./index.js",
     "./client": "./client/index.js",
-    "./webrtc": "./client/webrtc.js",
-    "./mesh": "./adapter/mesh.js",
-    "./redis-adapter": "./adapter/redis.js",
-    "./redis-store": "./store/redis.js",
-    "./sqlite-store": "./store/sqlite.js"
+    "./call": "./client/call.js",
+    "./link": "./link/servers.js",
+    "./link-redis": "./link/redis.js",
+    "./save-redis": "./save/redis.js",
+    "./save-file": "./save/file.js"
   },
   "engines": {
     "node": ">=22.13"
@@ -25,8 +25,8 @@
     "index.js",
     "index.d.ts",
     "client",
-    "adapter",
-    "store",
+    "link",
+    "save",
     "prebuilds",
     "PROTOCOL.md"
   ],
@@ -36,12 +36,14 @@
     "url": "git+https://github.com/Ibeneme/archilles.git"
   },
   "keywords": [
-    "websocket",
     "realtime",
-    "webrtc",
-    "signaling",
-    "rust",
-    "rooms"
+    "chat",
+    "live",
+    "rooms",
+    "presence",
+    "calls",
+    "multiplayer",
+    "rust"
   ],
   "devDependencies": {
     "redis": "^5"

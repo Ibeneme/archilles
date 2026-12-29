@@ -26,23 +26,25 @@ function checkRange(options, min, max) {
   }
 }
 
-async function createServer({
-  port = 3000, host = '0.0.0.0', authorize, origins,
-  maxClients = 100000, maxMessagesPerSecond = 100, maxMessageBytes = 64 * 1024, maxQueue = 256, maxQueueBytes = 16 * 1024 * 1024,
-  recoverMs = 0, authorizeMs = 10000, adapter, store, authorizeStream = () => false,
+async function startServer({
+  port = 3000, host = '0.0.0.0', allow, websites,
+  maxPeople = 100000, maxMessagesPerSecond = 100, maxMessageBytes = 64 * 1024, maxWaiting = 256, maxWaitingBytes = 16 * 1024 * 1024,
+  rememberMs = 0, allowMs = 10000, link, save: store, allowTopic = () => false, ...unknown
 } = {}) {
+  // A misspelled `allow` must not leave the server open to everyone.
+  for (const name in unknown) throw new TypeError(`startServer has no option "${name}"`);
   // Rust would silently turn Infinity or a larger number into a different limit.
-  checkRange({ maxClients, maxMessagesPerSecond, maxMessageBytes, maxQueue, maxQueueBytes }, 1, 2 ** 32 - 1);
-  checkRange({ recoverMs }, 0, 2 ** 32 - 1);
-  checkRange({ authorizeMs }, 1, 2 ** 31 - 1);
-  if (!authorize) {
-    if (!['127.0.0.1', '::1', 'localhost'].includes(host)) console.warn('[archilles] no authorize function: anyone who can reach this server can connect');
-    authorize = () => ({});
+  checkRange({ maxPeople, maxMessagesPerSecond, maxMessageBytes, maxWaiting, maxWaitingBytes }, 1, 2 ** 32 - 1);
+  checkRange({ rememberMs }, 0, 2 ** 32 - 1);
+  checkRange({ allowMs }, 1, 2 ** 31 - 1);
+  if (!allow) {
+    if (!['127.0.0.1', '::1', 'localhost'].includes(host)) console.warn('[archilles] no allow function: anyone who can reach this server can join');
+    allow = () => ({});
   }
   const { encode, decode, event } = await import('./client/codec.js');
   const node = randomUUID();
-  const sockets = new Map();
-  const namespaces = new Map();
+  const people = new Map();
+  const areas = new Map();
   const nodes = new Map(); // other server -> when we last heard from it
   const questions = new Map();
   let server;
@@ -57,10 +59,10 @@ async function createServer({
     const text = `[${JSON.stringify(node)},[${outgoing}]]`;
     outgoing = [];
     outgoingSize = 0;
-    Promise.resolve().then(() => adapter.publish(text)).catch(log('adapter publish failed'));
+    Promise.resolve().then(() => link.publish(text)).catch(log('could not reach the other servers'));
   }
   function share(...message) {
-    if (!adapter) return;
+    if (!link) return;
     const text = JSON.stringify(message);
     if (outgoing.push(text) === 1) setImmediate(shareNow);
     outgoingSize += text.length;
@@ -92,7 +94,7 @@ async function createServer({
     flush();
   };
   function disconnect(id) {
-    const state = sockets.get(id);
+    const state = people.get(id);
     if (state) state.ended = true; // ignore messages already on their way
     inOrder().disconnect(id);
     flush();
@@ -109,7 +111,7 @@ async function createServer({
       if (!nodes.has(from)) share('here'); // so a new server knows us at once
       nodes.set(from, Date.now());
       for (const message of messages) receiveShared(from, message);
-    } catch (e) { log('bad message from adapter')(e); }
+    } catch (e) { log('bad message from another server')(e); }
   }
   function receiveShared(from, [kind, ...rest]) {
     try {
@@ -119,10 +121,10 @@ async function createServer({
       else if (kind === 'gone') nodes.delete(from);
       else if (kind === 'ask') share('answer', from, rest[0], rest[1] === 'count' ? server.count(rest[2]) : localMembers(rest[2]));
       else if (kind === 'answer' && rest[0] === node) questions.get(rest[1])?.(from, rest[2]);
-    } catch (e) { log('bad message from adapter')(e); }
+    } catch (e) { log('bad message from another server')(e); }
   }
 
-  const localMembers = (room) => server.members(room).flatMap((id) => (sockets.has(id) ? [{ id, data: sockets.get(id).socket.data }] : []));
+  const localMembers = (room) => server.members(room).flatMap((id) => (people.has(id) ? [{ id, data: people.get(id).person.data }] : []));
   const dropLocal = (room) => server.members(room).forEach(disconnect);
   // Asks every linked server. One that does not answer in time has probably crashed, and is left out.
   function ask(what, room) {
@@ -142,47 +144,46 @@ async function createServer({
     });
   }
   const target = (room) => ({
-    emit: (name, data) => publish(room, event(name, data)),
-    members: async () => (await ask('members', room)).flat(),
+    send: (name, data) => publish(room, event(name, data)),
+    people: async () => (await ask('members', room)).flat(),
     count: async () => (await ask('count', room)).reduce((a, b) => a + b),
-    disconnect: () => { dropLocal(room); share('drop', room); },
+    remove: () => { dropLocal(room); share('drop', room); },
   });
 
-  // Rooms are kept apart per namespace. Everyone in a namespace is in its "all" room. Stream and "all" rooms have no leading slash, so they cannot collide.
-  function namespace(path) {
-    if (!path.startsWith('/')) throw new Error('namespace must start with /');
-    if (!namespaces.has(path)) {
+  // Rooms are kept apart per area. Everyone in an area is in its "all" room. Stream and "all" rooms have no leading slash, so they cannot collide.
+  function area(path) {
+    if (!path.startsWith('/')) throw new Error('an area must start with /');
+    if (!areas.has(path)) {
       const room = (name) => `${path}\0${name}`;
       const all = `all\0${path}`;
       const ns = {
-        room, all, onConnection: [], checks: [],
+        room, all, onJoin: [], checks: [],
         api: {
-          on: (name, fn) => {
-            if (name !== 'connection') throw new Error(`unknown event "${name}": a server has only "connection"`);
-            ns.onConnection.push(fn);
-          },
-          use: (fn) => { ns.checks.push(fn); },
-          to: (name) => target(room(name)),
+          onJoin: (fn) => { ns.onJoin.push(fn); },
+          check: (fn) => { ns.checks.push(fn); },
+          room: (name) => target(room(name)),
           ...target(all),
         },
       };
-      namespaces.set(path, ns);
+      areas.set(path, ns);
     }
-    return namespaces.get(path);
+    return areas.get(path);
   }
 
   async function open(id, request) {
     const [path, ip, headers] = JSON.parse(request);
     const handlers = new Map();
+    const leaving = [];
     const acks = new Map();
     let nextAck = 1;
-    const socket = {
+    const person = {
       id, ip, headers, data: {},
       on: (name, fn) => { handlers.set(name, [...(handlers.get(name) ?? []), fn]); },
       off: (name, fn) => { handlers.set(name, (handlers.get(name) ?? []).filter((f) => f !== fn)); },
-      emit: (name, data) => send(id, event(name, data)),
-      request: (name, data, ms = 5000) => new Promise((resolve, reject) => {
-        if (!sockets.has(id)) throw new Error('disconnected');
+      onLeave: (fn) => { leaving.push(fn); },
+      send: (name, data) => send(id, event(name, data)),
+      ask: (name, data, ms = 5000) => new Promise((resolve, reject) => {
+        if (!people.has(id)) throw new Error('this person has left');
         const ackId = nextAck++;
         const raw = event(name, data, ackId);
         const done = (fn) => (v) => { clearTimeout(timer); acks.delete(ackId); fn(v); };
@@ -190,33 +191,33 @@ async function createServer({
         acks.set(ackId, { resolve: done(resolve), reject: done(reject) });
         send(id, raw);
       }),
-      disconnect: () => disconnect(id),
+      remove: () => disconnect(id),
     };
-    const state = { socket, handlers, acks, pending: [], ready: false, ended: false, turns: new Map(), waiting: 0, readAt: 0 };
-    sockets.set(id, state);
-    const failed = (e) => { log('authorize, middleware or connection handler error')(e); disconnect(id); };
+    const state = { person, handlers, leaving, acks, pending: [], ready: false, ended: false, turns: new Map(), waiting: 0, readAt: 0 };
+    people.set(id, state);
+    const failed = (e) => { log('error in allow, check or onJoin')(e); disconnect(id); };
     try {
-      socket.url = new URL(`http://x${path}`); // not new URL(path, base): "//x/admin" would become "/admin" behind a proxy's back
-      const ns = namespaces.get(socket.url.pathname) ?? namespace('/');
-      socket.join = (room) => server.join(id, ns.room(room));
-      socket.leave = (room) => server.leave(id, ns.room(room));
-      socket.to = (room) => ({ emit: (name, data) => publish(ns.room(room), event(name, data), id) });
-      socket.broadcast = { emit: (name, data) => publish(ns.all, event(name, data), id) };
+      person.url = new URL(`http://x${path}`); // not new URL(path, base): "//x/admin" would become "/admin" behind a proxy's back
+      const ns = areas.get(person.url.pathname) ?? area('/');
+      person.enter = (room) => server.join(id, ns.room(room));
+      person.leave = (room) => server.leave(id, ns.room(room));
+      person.room = (room) => ({ send: (name, data) => publish(ns.room(room), event(name, data), id) });
+      person.sendOthers = (name, data) => publish(ns.all, event(name, data), id);
       const check = async () => {
         // Browsers always say which site opened a WebSocket. Other programs send no origin.
         const site = headers.origin ?? (headers['sec-fetch-site'] === 'cross-site' ? 'unknown' : undefined);
-        if (origins && site !== undefined && !origins.includes(site)) return false;
-        socket.user = await authorize(socket.url, { ip, headers });
-        if (!socket.user) return false;
-        for (const fn of ns.checks) if ((await fn(socket)) === false) return false;
+        if (websites && site !== undefined && !websites.includes(site)) return false;
+        person.user = await allow(person.url, { ip, headers });
+        if (!person.user) return false;
+        for (const fn of ns.checks) if (!(await fn(person))) return false;
         return true;
       };
       let timer;
       const late = new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`no answer within ${authorizeMs} ms`)), authorizeMs);
+        timer = setTimeout(() => reject(new Error(`no answer within ${allowMs} ms`)), allowMs);
       });
       const allowed = await Promise.race([check(), late]).finally(() => clearTimeout(timer));
-      if (!sockets.has(id)) return; // left while we were checking
+      if (!people.has(id)) return; // left while we were checking
       if (!allowed) {
         send(id, '[4]');
         return disconnect(id);
@@ -225,13 +226,13 @@ async function createServer({
       inOrder().hello(id);
       flush();
       state.ready = true;
-      for (const fn of ns.onConnection) Promise.resolve(fn(socket)).catch(failed);
+      for (const fn of ns.onJoin) Promise.resolve(fn(person)).catch(failed);
     } catch (e) { return failed(e); }
     state.pending.splice(0).forEach((raw) => receive(state, raw));
   }
 
   async function receive(state, raw) {
-    const { socket, handlers, acks } = state;
+    const { person, handlers, acks } = state;
     if (state.ended) return;
     let refuse = () => {};
     try {
@@ -239,19 +240,19 @@ async function createServer({
       const [type, a, b, c] = msg;
       if (type === 1) return void acks.get(a)?.resolve(b);
       if (type === 5) return inTurn(state, a, () => sendSaved(state, a, b));
-      if (type === 6) return inTurn(state, a, () => save(socket, a, b, c));
-      if (type === 7) return inTurn(state, a, () => server.leave(socket.id, `stream\0${a}`));
-      if (typeof type !== 'string' || type === 'disconnect') return; // clients may not fake a disconnect
+      if (type === 6) return inTurn(state, a, () => save(person, a, b, c));
+      if (type === 7) return inTurn(state, a, () => server.leave(person.id, `stream\0${a}`));
+      if (typeof type !== 'string') return;
       let replied = b === undefined;
       const reply = (value) => {
         if (replied) return;
         replied = true;
-        send(socket.id, encode([1, b, value]));
+        send(person.id, encode([1, b, value]));
       };
       refuse = () => {
         if (replied) return;
         replied = true;
-        send(socket.id, JSON.stringify([8, b, 'the server failed to handle this'])); // the reason stays in the log
+        send(person.id, JSON.stringify([8, b, 'the server failed to handle this'])); // the reason stays in the log
       };
       for (const fn of handlers.get(type) ?? []) await fn(a, reply);
     } catch (e) {
@@ -263,7 +264,7 @@ async function createServer({
   // Handles one client's requests for a stream one after another, however long the permission checks take.
   function inTurn(state, stream, work) {
     if (!isStream(stream)) return;
-    if (++state.waiting > MAX_WAITING) return disconnect(state.socket.id);
+    if (++state.waiting > MAX_WAITING) return disconnect(state.person.id);
     const turn = (state.turns.get(stream) ?? Promise.resolve())
       .then(() => (state.ended ? undefined : work()))
       .catch((e) => log('stream error')(e?.message ?? e))
@@ -276,13 +277,13 @@ async function createServer({
 
   // Client asks for saved messages after number `after`.
   async function sendSaved(state, stream, after) {
-    const { socket } = state;
+    const { person } = state;
     if (!Number.isSafeInteger(after) || after < 0) return;
-    if (!store || !(await authorizeStream(socket, stream, 'read'))) {
-      server.leave(socket.id, `stream\0${stream}`); // it may have been allowed before
-      return send(socket.id, JSON.stringify([5, stream, null]));
+    if (!store || !(await allowTopic(person, stream, 'read'))) {
+      server.leave(person.id, `stream\0${stream}`); // it may have been allowed before
+      return send(person.id, JSON.stringify([5, stream, null]));
     }
-    server.join(socket.id, `stream\0${stream}`); // join first, so nothing falls between history and live
+    server.join(person.id, `stream\0${stream}`); // join first, so nothing falls between history and live
     for (let wait; (wait = state.readAt - Date.now()) > 0;) await sleep(wait);
     if (state.ended) return;
     const rows = await store.read(stream, after, PAGE);
@@ -296,40 +297,40 @@ async function createServer({
     }
     state.readAt = Math.max(Date.now(), state.readAt) + size / READ_BYTES_PER_MS;
     const more = page.length < rows.length || rows.length === PAGE;
-    send(socket.id, `[5,${JSON.stringify(stream)},${after},[${page}],${more}]`);
+    send(person.id, `[5,${JSON.stringify(stream)},${after},[${page}],${more}]`);
   }
-  async function save(socket, stream, id, data) {
+  async function save(person, stream, id, data) {
     if (typeof id !== 'string' || !id || id.length > 100) return;
-    const ok = store && (await authorizeStream(socket, stream, 'write'));
-    send(socket.id, JSON.stringify([6, id, ok ? await append(stream, data, id) : null]));
+    const ok = store && (await allowTopic(person, stream, 'write'));
+    send(person.id, JSON.stringify([6, id, ok ? await append(stream, data, id) : null]));
   }
   // Repeating an id returns the first number again, so retries never store twice.
   async function append(stream, data, id = randomUUID()) {
-    if (!store) throw new Error('createServer needs a store to save messages');
-    if (!isStream(stream)) throw new TypeError('stream must be a string of 1 to 200 characters');
+    if (!store) throw new Error('startServer needs the save option to save messages');
+    if (!isStream(stream)) throw new TypeError('a topic must be a string of 1 to 200 characters');
     if (isBytes(data)) throw new TypeError('saved messages must be JSON, not bytes');
     const seq = await store.append(stream, id, data ?? null);
     publish(`stream\0${stream}`, JSON.stringify([5, stream, seq - 1, [[seq, data ?? null]], false]));
     return seq;
   }
 
-  async function closed({ socket, handlers, acks }) {
-    for (const ack of [...acks.values()]) ack.reject(new Error('disconnected'));
-    for (const fn of handlers.get('disconnect') ?? []) {
-      try { await fn(); } catch (e) { log(`disconnect handler error (${socket.id})`)(e); }
+  async function closed({ person, leaving, acks }) {
+    for (const ack of [...acks.values()]) ack.reject(new Error('this person has left'));
+    for (const fn of leaving) {
+      try { await fn(); } catch (e) { log(`onLeave error (${person.id})`)(e); }
     }
   }
 
-  const options = { host, port, maxPerSecond: maxMessagesPerSecond, maxMessage: maxMessageBytes, maxQueue, maxQueueBytes, recoverMs, maxClients };
-  namespace('/');
+  const options = { host, port, maxPerSecond: maxMessagesPerSecond, maxMessage: maxMessageBytes, maxQueue: maxWaiting, maxQueueBytes: maxWaitingBytes, recoverMs: rememberMs, maxClients: maxPeople };
+  area('/');
   const [OPEN, , SIGNAL, GONE] = [0, 1, 2, 3]; // as in src/lib.rs
   function onEvent(kind, id, data, bin) {
     if (kind === OPEN) return void open(id, data);
     if (kind === SIGNAL) return share('signal', ...JSON.parse(data));
-    const state = sockets.get(id);
+    const state = people.get(id);
     if (!state) return;
     if (kind === GONE) {
-      sockets.delete(id);
+      people.delete(id);
       state.ended = true;
       if (state.ready) closed(state);
     } else if (state.ready) receive(state, bin ?? data);
@@ -342,9 +343,9 @@ async function createServer({
   const early = []; // clients can connect before listen() has returned
   server = await native.listen(options, (batch) => { if (server) onEvents(batch); else early.push(batch); });
   early.splice(0).forEach(onEvents);
-  try { await adapter?.subscribe(fromOtherServer); } catch (e) { server.close(); throw e; }
+  try { await link?.subscribe(fromOtherServer); } catch (e) { server.close(); throw e; }
   let alive;
-  if (adapter) {
+  if (link) {
     share('here');
     alive = setInterval(() => {
       share('here');
@@ -354,20 +355,20 @@ async function createServer({
   function close() {
     clearInterval(alive);
     inOrder().close();
-    adapter?.close?.();
+    link?.close?.();
   }
   // Sends clients away a few at a time, so they do not all reach the other servers in the same second.
   async function shutdown(ms = 10000) {
     server.drain();
     const start = Date.now();
-    const total = sockets.size;
+    const total = people.size;
     let sent = 0;
-    for (const id of [...sockets.keys()]) {
+    for (const id of [...people.keys()]) {
       disconnect(id);
       const early = (++sent / total) * ms - (Date.now() - start);
       if (early > 10) await sleep(early);
     }
-    while (sockets.size) await sleep(20); // the native side drops whoever does not leave within 5 seconds
+    while (people.size) await sleep(20); // the native side drops whoever does not leave within 5 seconds
     share('gone');
     await sleep(50); // lets the message out
     close();
@@ -375,12 +376,15 @@ async function createServer({
 
   return {
     port: server.port,
-    ...namespace('/').api,
-    of: (path) => namespace(path).api,
-    append,
-    stats: () => ({ ...server.counts(), servers: nodes.size + 1 }),
+    ...area('/').api,
+    area: (path) => area(path).api,
+    save: append,
+    stats: () => {
+      const { clients, received, sent } = server.counts();
+      return { people: clients, received, sent, servers: nodes.size + 1 };
+    },
     shutdown,
     close,
   };
 }
-module.exports = { createServer };
+module.exports = { startServer };

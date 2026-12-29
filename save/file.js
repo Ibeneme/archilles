@@ -1,8 +1,8 @@
 const { DatabaseSync } = require('node:sqlite');
 
-// Saves messages in one file. For servers on different machines use store/redis.js.
-// Nothing is deleted automatically: call prune() on a timer to limit the file size.
-function sqliteStore(file) {
+// Saves messages in one file. For servers on different machines use save/redis.js.
+// Nothing is deleted automatically: call keepNewest() on a timer to limit the file size.
+function saveToFile(file) {
   const db = new DatabaseSync(file);
   db.exec(`PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 5000;
     CREATE TABLE IF NOT EXISTS messages (stream TEXT, seq INTEGER, id TEXT, data TEXT,
@@ -20,11 +20,11 @@ function sqliteStore(file) {
     },
     read: (stream, after, limit) => read.all(stream, after, limit).map((r) => [r.seq, JSON.parse(r.data)]),
     // Keeps the newest `keep` messages of a stream (at least one, so numbering continues).
-    prune: (stream, keep) => {
+    keepNewest: (stream, keep) => {
       if (!(keep >= 1)) throw new RangeError('keep must be at least 1');
       trim.run(stream, keep);
     },
     close: () => db.close(),
   };
 }
-module.exports = { sqliteStore };
+module.exports = { saveToFile };

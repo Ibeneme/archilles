@@ -58,7 +58,7 @@ jobs:
       - run: composer validate --strict
       - name: Test every client against a real server
         run: |
-          export ARCHILLES_CLIENTS="{\"python\":[\".venv/bin/python\",\"test/clients/conformance.py\"],\"python poll\":[\".venv/bin/python\",\"test/clients/conformance.py\",\"poll\"],\"ruby\":[\"ruby\",\"test/clients/conformance.rb\"],\"php\":[\"php\",\"test/clients/conformance.php\"],\"go ws\":[\"$RUNNER_TEMP/conformance\",\"ws\"],\"go poll\":[\"$RUNNER_TEMP/conformance\",\"poll\"]}"
+          export ARCHILLES_CLIENTS="{\"python\":[\".venv/bin/python\",\"test/clients/conformance.py\"],\"python http\":[\".venv/bin/python\",\"test/clients/conformance.py\",\"poll\"],\"ruby\":[\"ruby\",\"test/clients/conformance.rb\"],\"php\":[\"php\",\"test/clients/conformance.php\"],\"go live\":[\"$RUNNER_TEMP/conformance\",\"live\"],\"go http\":[\"$RUNNER_TEMP/conformance\",\"http\"]}"
           npm test
         env:
           REDIS_URL: redis://127.0.0.1:6379
@@ -92,8 +92,8 @@ jobs:
         run: |
           tgz="$PWD/$(ls archilles-*.tgz)"
           mkdir "$RUNNER_TEMP/app" && cd "$RUNNER_TEMP/app" && npm init -y && npm install "$tgz"
-          node -e "require('archilles').createServer({ port: 0 }).then((io) => { console.log('port', io.port); io.close(); })"
-          node --input-type=module -e "import 'archilles/client'; import 'archilles/webrtc'; import 'archilles/mesh'; import 'archilles/redis-adapter'; import 'archilles/redis-store'; import 'archilles/sqlite-store';"
+          node -e "require('archilles').startServer({ port: 0 }).then((server) => { console.log('port', server.port); server.close(); })"
+          node --input-type=module -e "import 'archilles/client'; import 'archilles/call'; import 'archilles/link'; import 'archilles/link-redis'; import 'archilles/save-redis'; import 'archilles/save-file';"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with: { name: package, path: archilles-*.tgz, if-no-files-found: error }
 

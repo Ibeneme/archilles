@@ -13,12 +13,12 @@ module Archilles
 
   NETWORK_ERRORS = [SystemCallError, IOError, SocketError, Net::OpenTimeout, Net::HTTPBadResponse, OpenSSL::SSL::SSLError].freeze
 
-  # Connects, yields the client and disconnects. Made for web requests and jobs.
-  def self.open(url, **options)
+  # Joins, yields the client and leaves. Made for web requests and jobs.
+  def self.join(url, **options)
     client = Client.new(url, **options)
     yield client
   ensure
-    client&.close
+    client&.leave
   end
 
   # Not thread-safe: use one client per thread.
@@ -36,7 +36,11 @@ module Archilles
     # What the block returns is the reply if the server asked for one.
     def on(name, &block) = @handlers[name] << block
 
-    def connect
+    def on_join(&block) = @handlers[:join] << block # also after every reconnect
+    def on_drop(&block) = @handlers[:drop] << block
+    def on_direct(&block) = @handlers[:direct] << block
+
+    def join
       @token = @id = nil
       @received = 0
       @inbox.clear
@@ -45,12 +49,12 @@ module Archilles
       self
     end
 
-    def emit(name, data = nil)
+    def send(name, data = nil)
       deliver([name, data])
       nil
     end
 
-    def request(name, data = nil, timeout: @timeout)
+    def ask(name, data = nil, timeout: @timeout)
       ack = @next_ack += 1
       deadline = now + timeout
       deliver([name, data, ack])
@@ -62,11 +66,11 @@ module Archilles
 
     # Returns the message number once the server has saved it.
     # After TimedOut, call it again with the same id: the message is never saved twice.
-    def publish(stream, data = nil, id: SecureRandom.uuid, timeout: 15)
+    def save(stream, data = nil, id: SecureRandom.uuid, timeout: 15)
       deadline = now + timeout
       until @saved.key?(id)
         begin
-          connect unless @token
+          join unless @token
           size = JSON.generate([6, stream, id, data]).bytesize
           raise ArgumentError, "too large: the server allows #{@max} bytes" if @max && size > @max
           deliver([6, stream, id, data])
@@ -79,11 +83,11 @@ module Archilles
           sleep 0.2
         end
       end
-      @saved.delete(id) || raise(Refused, "not allowed to publish to #{stream}")
+      @saved.delete(id) || raise(Refused, "not allowed to save to #{stream}")
     end
 
     # Calls the block with (data, number) for saved messages after `after`, then for live ones, during `listen`.
-    def subscribe(stream, after: 0, &block)
+    def follow(stream, after: 0, &block)
       @streams[stream] = { last: after, seen: after, syncing: false, fn: block }
       sync(stream) if @token
     end
@@ -94,7 +98,7 @@ module Archilles
       failures = 0
       until @stopped
         begin
-          connect unless @token
+          join unless @token
           step(now + 30)
           failures = 0
         rescue Refused
@@ -111,7 +115,7 @@ module Archilles
 
     def stop = @stopped = true
 
-    def close
+    def leave
       call(:post, "#{@token}.close", "[]", 2) if @token
     rescue Error, *NETWORK_ERRORS
       nil # the server drops the session on its own
@@ -127,16 +131,16 @@ module Archilles
     def lost
       was_online = @id
       @token = @id = nil
-      fire("disconnect", nil) if was_online
+      fire(:drop, nil) if was_online
     end
 
     def deliver(msg)
-      connect unless @token
+      join unless @token
       begin
         post(msg)
       rescue Gone # not processed, so it is safe to send again
         lost
-        connect
+        join
         post(msg)
       end
     end
@@ -221,10 +225,10 @@ module Archilles
       when 0
         @id = a
         @max = b[/-(\d+)/, 1]&.to_i
-        fire("connect", nil)
+        fire(:join, nil)
         @streams.each_key { |s| sync(s) }
       when 1 then @acks[a] = b
-      when 2 then fire("signal", { "from" => a, "payload" => b })
+      when 2 then fire(:direct, { "from" => a, "data" => b })
       when 4 then raise Refused, "the server refused this client"
       when 5 then saved(a, b, c, d)
       when 6 then @saved[a] = b

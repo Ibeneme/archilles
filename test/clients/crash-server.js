@@ -1,11 +1,11 @@
-const { createServer } = require('../../index.js');
-const { sqliteStore } = require('../../store/sqlite.js');
+const { startServer } = require('../../index.js');
+const { saveToFile } = require('../../save/file.js');
 
 if (process.send) {
   const [file, port] = process.argv.slice(2);
-  createServer({ port: Number(port), host: '127.0.0.1', store: sqliteStore(file), authorizeStream: () => true, maxMessagesPerSecond: 1000 })
-    .then((io) => {
-      io.on('connection', (s) => s.on('echo', (d, reply) => reply(d)));
-      process.send(io.port);
+  startServer({ port: Number(port), host: '127.0.0.1', save: saveToFile(file), allowTopic: () => true, maxMessagesPerSecond: 1000 })
+    .then((app) => {
+      app.onJoin((s) => s.on('echo', (d, reply) => reply(d)));
+      process.send(app.port);
     });
 }

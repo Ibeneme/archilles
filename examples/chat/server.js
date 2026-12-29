@@ -1,39 +1,39 @@
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
-const { createServer } = require('../../index.js');
+const { startServer } = require('../../index.js');
 
 const files = {
   '/': ['index.html', 'text/html; charset=utf-8'],
   '/client/index.js': ['../../client/index.js', 'text/javascript'],
   '/client/codec.js': ['../../client/codec.js', 'text/javascript'],
   '/client/poll.js': ['../../client/poll.js', 'text/javascript'],
-  '/client/webrtc.js': ['../../client/webrtc.js', 'text/javascript'],
+  '/client/call.js': ['../../client/call.js', 'text/javascript'],
 };
 
 (async () => {
-  const members = new Map(); // id -> name
-  const io = await createServer({
+  const names = new Map(); // id -> name, for everyone in the lobby
+  const server = await startServer({
     port: 3001,
     host: '127.0.0.1',
-    // Demo only: anyone may pick a name. Check a real token here.
-    authorize: (url) => ({ name: (url.searchParams.get('name') || 'guest').slice(0, 30) }),
+    // Demo only: anyone may pick a name. Check a real login here.
+    allow: (url) => ({ name: (url.searchParams.get('name') || 'guest').slice(0, 30) }),
   });
-  io.on('connection', (socket) => {
-    const { name } = socket.user;
-    socket.on('join', (_, reply) => {
-      if (members.has(socket.id)) return;
-      socket.join('lobby');
-      // Reply first: the newcomer must know the others before their WebRTC signals arrive.
-      reply([...members]);
-      members.set(socket.id, name);
-      socket.to('lobby').emit('peer-joined', [socket.id, name]);
+  server.onJoin((person) => {
+    const { name } = person.user;
+    person.on('enter', (_, reply) => {
+      if (names.has(person.id)) return;
+      person.enter('lobby');
+      // Reply first: the newcomer must know the others before their calls arrive.
+      reply([...names]);
+      names.set(person.id, name);
+      person.room('lobby').send('arrived', [person.id, name]);
     });
-    socket.on('chat', (text) => {
-      if (members.has(socket.id) && typeof text === 'string') io.to('lobby').emit('chat', { name, text: text.slice(0, 500) });
+    person.on('chat', (text) => {
+      if (names.has(person.id) && typeof text === 'string') server.room('lobby').send('chat', { name, text: text.slice(0, 500) });
     });
-    socket.on('disconnect', () => {
-      if (members.delete(socket.id)) io.to('lobby').emit('peer-left', socket.id);
+    person.onLeave(() => {
+      if (names.delete(person.id)) server.room('lobby').send('left', person.id);
     });
   });
 

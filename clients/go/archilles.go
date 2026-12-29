@@ -19,7 +19,7 @@ import (
 )
 
 var (
-	ErrOffline  = errors.New("archilles: offline and the queue is full")
+	ErrOffline  = errors.New("archilles: offline and too many messages are waiting")
 	ErrRefused  = errors.New("archilles: refused by the server")
 	ErrClosed   = errors.New("archilles: client closed")
 	ErrTooLarge = errors.New("archilles: message is larger than the server allows")
@@ -30,6 +30,14 @@ const (
 	resyncEvery  = time.Minute // finds a saved message whose live copy was lost between servers
 	retryPublish = 10 * time.Second
 	openWithin   = 10 * time.Second
+)
+
+// Keys of handlers for what happens to the client itself.
+const (
+	joinKey    = "\x00join"
+	dropKey    = "\x00drop"
+	refusedKey = "\x00refused"
+	directKey  = "\x00direct"
 )
 
 // Data is a received value: either JSON or, when Bytes is not nil, binary.
@@ -51,8 +59,8 @@ type Handler func(data Data, reply func(any))
 
 // Options may be nil for the defaults.
 type Options struct {
-	Queue      int      // messages kept while offline, default 64
-	Transports []string // default "ws", then "poll" when WebSocket is blocked
+	MaxWaiting int      // messages kept while offline, default 64
+	Ways       []string // default "live", then "http" when a live connection is blocked
 }
 
 type frame struct {
@@ -97,28 +105,28 @@ type Client struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	mu        sync.Mutex
-	id, token string
-	recovered bool
-	received  int64
-	nextAck   int64
-	gap       time.Duration
-	maxBytes  int // 0 when the server did not say
-	handlers  map[string][]Handler
-	acks      map[int64]chan answer
-	streams   map[string]*stream
-	outbox    map[string]*saved
-	order     []string
-	waiting   []frame
-	out       []frame
-	tasks     []func()
-	outReady  chan struct{}
-	taskReady chan struct{}
-	pumpReady chan struct{}
+	mu         sync.Mutex
+	id, token  string
+	remembered bool
+	received   int64
+	nextAck    int64
+	gap        time.Duration
+	maxBytes   int // 0 when the server did not say
+	handlers   map[string][]Handler
+	acks       map[int64]chan answer
+	streams    map[string]*stream
+	outbox     map[string]*saved
+	order      []string
+	waiting    []frame
+	out        []frame
+	tasks      []func()
+	outReady   chan struct{}
+	taskReady  chan struct{}
+	pumpReady  chan struct{}
 }
 
-// Connect starts connecting in the background and returns at once.
-func Connect(url string, opt *Options) *Client {
+// Join starts connecting in the background and returns at once.
+func Join(url string, opt *Options) *Client {
 	c := &Client{
 		url: url, handlers: map[string][]Handler{}, acks: map[int64]chan answer{},
 		streams: map[string]*stream{}, outbox: map[string]*saved{},
@@ -127,11 +135,11 @@ func Connect(url string, opt *Options) *Client {
 	if opt != nil {
 		c.opt = *opt
 	}
-	if c.opt.Queue == 0 {
-		c.opt.Queue = 64
+	if c.opt.MaxWaiting == 0 {
+		c.opt.MaxWaiting = 64
 	}
-	if len(c.opt.Transports) == 0 {
-		c.opt.Transports = []string{"ws", "poll"}
+	if len(c.opt.Ways) == 0 {
+		c.opt.Ways = []string{"live", "http"}
 	}
 	c.ctx, c.cancel = context.WithCancel(context.Background())
 	go c.runTasks()
@@ -142,18 +150,45 @@ func Connect(url string, opt *Options) *Client {
 // ID is empty while offline.
 func (c *Client) ID() string { c.mu.Lock(); defer c.mu.Unlock(); return c.id }
 
-// Recovered reports whether the last reconnect kept rooms and missed messages.
-func (c *Client) Recovered() bool { c.mu.Lock(); defer c.mu.Unlock(); return c.recovered }
+// Remembered reports whether the last reconnect kept rooms and missed messages.
+func (c *Client) Remembered() bool { c.mu.Lock(); defer c.mu.Unlock(); return c.remembered }
 
-// On adds a handler. "connect", "disconnect", "signal" and "refused" come from the client itself.
+// On adds a handler for messages with this name.
 func (c *Client) On(name string, fn Handler) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.handlers[name] = append(c.handlers[name], fn)
 }
 
-// Emit sends an event, or queues it while offline. A []byte is sent as binary, anything else as JSON.
-func (c *Client) Emit(name string, data any) error {
+// OnJoin runs fn when connected, also after every reconnect.
+func (c *Client) OnJoin(fn func()) { c.On(joinKey, func(Data, func(any)) { fn() }) }
+
+// OnDrop runs fn when the connection drops. The client reconnects on its own.
+func (c *Client) OnDrop(fn func()) { c.On(dropKey, func(Data, func(any)) { fn() }) }
+
+// OnRefused runs fn when the server says no. The topic is empty when it refused the whole client.
+func (c *Client) OnRefused(fn func(topic string)) {
+	c.On(refusedKey, func(d Data, _ func(any)) {
+		var topic string
+		_ = json.Unmarshal(d.JSON, &topic)
+		fn(topic)
+	})
+}
+
+// OnDirect runs fn for a message from one person in the same room.
+func (c *Client) OnDirect(fn func(from string, data Data)) {
+	c.On(directKey, func(d Data, _ func(any)) {
+		var m struct {
+			From string
+			Data json.RawMessage
+		}
+		_ = json.Unmarshal(d.JSON, &m)
+		fn(m.From, Data{JSON: m.Data})
+	})
+}
+
+// Send sends a message, or keeps it while offline. A []byte is sent as binary, anything else as JSON.
+func (c *Client) Send(name string, data any) error {
 	raw, err := encode(name, data)
 	if err != nil {
 		return err
@@ -163,8 +198,8 @@ func (c *Client) Emit(name string, data any) error {
 	return c.send(raw)
 }
 
-// Request sends an event and waits for the reply or for ctx to end.
-func (c *Client) Request(ctx context.Context, name string, data any) (Data, error) {
+// Ask sends a message and waits for the answer or for ctx to end.
+func (c *Client) Ask(ctx context.Context, name string, data any) (Data, error) {
 	reply := make(chan answer, 1)
 	c.mu.Lock()
 	c.nextAck++
@@ -189,12 +224,12 @@ func (c *Client) Request(ctx context.Context, name string, data any) (Data, erro
 	}
 }
 
-// Subscribe calls fn for saved messages after number `after`, in order, then for live ones.
-func (c *Client) Subscribe(name string, after int64, fn func(data Data, seq int64)) error {
+// Follow calls fn for saved messages after number `after`, in order, then for live ones.
+func (c *Client) Follow(name string, after int64, fn func(data Data, seq int64)) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.streams[name] != nil {
-		return fmt.Errorf("archilles: already subscribed to %s", name)
+		return fmt.Errorf("archilles: already following %s", name)
 	}
 	c.streams[name] = &stream{last: after, seen: after, fn: fn}
 	if c.id != "" {
@@ -203,7 +238,8 @@ func (c *Client) Subscribe(name string, after int64, fn func(data Data, seq int6
 	return nil
 }
 
-func (c *Client) Unsubscribe(name string) {
+// Unfollow stops the messages of a topic.
+func (c *Client) Unfollow(name string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.streams[name] != nil && c.id != "" {
@@ -212,15 +248,15 @@ func (c *Client) Unsubscribe(name string) {
 	delete(c.streams, name)
 }
 
-// Publish returns the message number once the server has saved it, retrying until ctx ends.
-func (c *Client) Publish(ctx context.Context, stream string, data any) (int64, error) {
+// Save returns the message number once the server has saved it, retrying until ctx ends.
+func (c *Client) Save(ctx context.Context, stream string, data any) (int64, error) {
 	b := make([]byte, 16)
 	_, _ = rand.Read(b)
-	return c.PublishID(ctx, stream, data, hex.EncodeToString(b))
+	return c.SaveID(ctx, stream, data, hex.EncodeToString(b))
 }
 
-// PublishID is Publish with your own id. The server never saves the same id twice in a stream.
-func (c *Client) PublishID(ctx context.Context, stream string, data any, id string) (int64, error) {
+// SaveID is Save with your own id. The server never saves the same id twice in a stream.
+func (c *Client) SaveID(ctx context.Context, stream string, data any, id string) (int64, error) {
 	raw, err := json.Marshal([]any{6, stream, id, data})
 	if err != nil {
 		return 0, err
@@ -229,7 +265,7 @@ func (c *Client) PublishID(ctx context.Context, stream string, data any, id stri
 	c.mu.Lock()
 	if c.outbox[id] != nil {
 		c.mu.Unlock()
-		return 0, fmt.Errorf("archilles: %s is already being published", id)
+		return 0, fmt.Errorf("archilles: %s is already being saved", id)
 	}
 	c.outbox[id] = m
 	c.order = append(c.order, id)
@@ -246,8 +282,8 @@ func (c *Client) PublishID(ctx context.Context, stream string, data any, id stri
 	}
 }
 
-// Close disconnects for good.
-func (c *Client) Close() { c.cancel() }
+// Leave disconnects for good.
+func (c *Client) Leave() { c.cancel() }
 
 func signal(ch chan struct{}) {
 	select {
@@ -279,7 +315,7 @@ func (c *Client) send(raw frame) error {
 		return ErrClosed
 	case c.id != "":
 		c.write(raw)
-	case len(c.waiting) < c.opt.Queue:
+	case len(c.waiting) < c.opt.MaxWaiting:
 		c.waiting = append(c.waiting, raw)
 	default:
 		return ErrOffline
@@ -328,7 +364,7 @@ func (c *Client) runTasks() {
 
 func (c *Client) run() {
 	for retry, pick := 0, 0; c.ctx.Err() == nil; retry++ {
-		greeted := c.connection(c.opt.Transports[pick%len(c.opt.Transports)])
+		greeted := c.connection(c.opt.Ways[pick%len(c.opt.Ways)])
 		if greeted {
 			retry, pick = 0, 0
 		} else {
@@ -346,7 +382,7 @@ func (c *Client) connection(transport string) (greeted bool) {
 	ctx, cancel := context.WithCancel(c.ctx)
 	defer cancel()
 	var l link
-	if transport == "poll" {
+	if transport == "http" {
 		l = newPoll(c.url)
 	} else {
 		c.mu.Lock()
@@ -380,7 +416,7 @@ func (c *Client) connection(transport string) (greeted bool) {
 		if msg.kind == 0 && msg.name == "" {
 			opening.Stop()
 			greeted = true
-			c.hello(ctx, cancel, l, msg, transport == "poll")
+			c.hello(ctx, cancel, l, msg, transport == "http")
 		} else {
 			c.received++
 			c.receive(msg)
@@ -391,7 +427,7 @@ func (c *Client) connection(transport string) (greeted bool) {
 	defer c.mu.Unlock()
 	if c.id != "" {
 		c.id = ""
-		c.fire("disconnect", Data{}, noReply)
+		c.fire(dropKey, Data{}, noReply)
 	}
 	return greeted
 }
@@ -400,13 +436,13 @@ func (c *Client) hello(ctx context.Context, cancel func(), l link, msg message, 
 	var limit float64
 	_ = json.Unmarshal(msg.at(1), &c.id)
 	_ = json.Unmarshal(msg.at(2), &c.token)
-	_ = json.Unmarshal(msg.at(3), &c.recovered)
+	_ = json.Unmarshal(msg.at(3), &c.remembered)
 	_ = json.Unmarshal(msg.at(4), &limit)
 	c.maxBytes = 0
 	if _, size, ok := strings.Cut(c.token, "-"); ok {
 		c.maxBytes, _ = strconv.Atoi(size)
 	}
-	if !c.recovered {
+	if !c.remembered {
 		c.received = 1
 	}
 	if polling {
@@ -414,7 +450,7 @@ func (c *Client) hello(ctx context.Context, cancel func(), l link, msg message, 
 	}
 	c.gap = time.Duration(2 / max(limit, 1) * float64(time.Second))
 	c.out = nil
-	c.fire("connect", Data{}, noReply)
+	c.fire(joinKey, Data{}, noReply)
 	// After the handlers, so they can rejoin rooms before queued messages go out.
 	c.later(func() {
 		c.mu.Lock()
@@ -562,10 +598,10 @@ func (c *Client) receive(msg message) {
 			}
 		}
 	case 2:
-		body, _ := json.Marshal(map[string]json.RawMessage{"from": msg.at(1), "payload": msg.at(2)})
-		c.fire("signal", Data{JSON: body}, noReply)
+		body, _ := json.Marshal(map[string]json.RawMessage{"from": msg.at(1), "data": msg.at(2)})
+		c.fire(directKey, Data{JSON: body}, noReply)
 	case 4:
-		c.fire("refused", Data{}, noReply)
+		c.fire(refusedKey, Data{}, noReply)
 		for _, m := range c.outbox {
 			finish(m, savedResult{err: ErrRefused})
 		}
@@ -611,7 +647,7 @@ func (c *Client) saved(msg message) {
 	if prev == nil {
 		delete(c.streams, name)
 		body, _ := json.Marshal(name)
-		c.fire("refused", Data{JSON: body}, noReply)
+		c.fire(refusedKey, Data{JSON: body}, noReply)
 		return
 	}
 	number := func(row [2]json.RawMessage) (n int64) { _ = json.Unmarshal(row[0], &n); return }

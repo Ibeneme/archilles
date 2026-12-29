@@ -19,11 +19,11 @@ function check(string $what, mixed $got, mixed $want): void
 
 $c = new Client($argv[1]);
 $c->on('question', fn ($d) => $d + 1);
-check('json echo', $c->request('echo', ['a' => ['é', null]]), ['a' => ['é', null]]);
+check('json echo', $c->ask('echo', ['a' => ['é', null]]), ['a' => ['é', null]]);
 $bytes = implode('', array_map('chr', range(0, 255)));
-check('binary echo', $c->request('echo', new Bytes($bytes))->data, $bytes);
-check('server request', $c->request('ask me'), 42);
-foreach ([[ArchillesException::class, fn () => $c->request('fail')], [LengthException::class, fn () => $c->publish('s', str_repeat('x', 70000))]] as [$error, $bad]) {
+check('binary echo', $c->ask('echo', new Bytes($bytes))->data, $bytes);
+check('server request', $c->ask('ask me'), 42);
+foreach ([[ArchillesException::class, fn () => $c->ask('fail')], [LengthException::class, fn () => $c->save('s', str_repeat('x', 70000))]] as [$error, $bad]) {
     try {
         $bad();
         $got = 'no error';
@@ -33,9 +33,9 @@ foreach ([[ArchillesException::class, fn () => $c->request('fail')], [LengthExce
     check('error', $got, $error);
 }
 $saved = $live = [];
-$c->subscribe('s', function ($d, $seq) use (&$saved) { $saved[] = [$d, $seq]; });
-check('publish', array_map(fn ($i) => $c->publish('s', $i, "id-$i"), range(1, 20)), range(1, 20));
-check('publish twice', $c->publish('s', 20, 'id-20'), 20);
+$c->follow('s', function ($d, $seq) use (&$saved) { $saved[] = [$d, $seq]; });
+check('publish', array_map(fn ($i) => $c->save('s', $i, "id-$i"), range(1, 20)), range(1, 20));
+check('publish twice', $c->save('s', 20, 'id-20'), 20);
 $c->on('m', function ($d) use (&$live, $c) {
     $live[] = $d;
     if (count($live) === 10) {
@@ -44,15 +44,15 @@ $c->on('m', function ($d) use (&$live, $c) {
 });
 $first = $c->id;
 try {
-    $c->emit('cut');
+    $c->send('cut');
 } catch (ArchillesException) {
     // The connection may die before the answer.
 }
 $c->listen();
 check('missed messages', $live, range(1, 10));
 check('same session', $c->id, $first);
-check('publish after cut', $c->publish('s', 21), 21);
-$c->request('echo', 1);
+check('publish after cut', $c->save('s', 21), 21);
+$c->ask('echo', 1);
 check('saved messages', $saved, array_map(fn ($i) => [$i, $i], range(1, 21)));
-$c->close();
+$c->leave();
 echo "conformance ok\n";

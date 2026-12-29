@@ -10,15 +10,15 @@ async function serve(kind) {
   let broadcast, port;
   const text = 'x'.repeat(100);
   if (kind === 'archilles') {
-    const io = await require('../index.js').createServer({ port: 0, host: '127.0.0.1', maxMessagesPerSecond: 1e9 });
-    io.on('connection', (s) => { s.join('r'); s.on('echo', (d) => s.emit('m', d)); });
-    broadcast = () => io.to('r').emit('m', text);
-    port = io.port;
+    const app = await require('../index.js').startServer({ port: 0, host: '127.0.0.1', maxMessagesPerSecond: 1e9 });
+    app.onJoin((s) => { s.enter('r'); s.on('echo', (d) => s.send('m', d)); });
+    broadcast = () => app.room('r').send('m', text);
+    port = app.port;
   } else {
     const http = require('node:http').createServer();
-    const io = new (require('socket.io').Server)(http, { transports: ['websocket'] });
-    io.on('connection', (s) => { s.join('r'); s.on('echo', (d) => s.emit('m', d)); });
-    broadcast = () => io.to('r').emit('m', text);
+    const app = new (require('person.app').Server)(http, { ways: ['websocket'] });
+    app.onJoin((s) => { s.enter('r'); s.on('echo', (d) => s.send('m', d)); });
+    broadcast = () => app.room('r').send('m', text);
     await new Promise((r) => http.listen(0, '127.0.0.1', r));
     port = http.address().port;
   }
@@ -46,7 +46,7 @@ async function measure(kind, burst) {
   let got = 0, target = Infinity, done;
   const open = () => new Promise((resolve, reject) => {
     setTimeout(() => reject(new Error('client could not connect')), 10000).unref();
-    const ws = new WebSocket(`ws://127.0.0.1:${port}${kind === 'archilles' ? '/' : '/socket.io/?EIO=4&transport=websocket'}`);
+    const ws = new WebSocket(`ws://127.0.0.1:${port}${kind === 'archilles' ? '/' : '/person.app/?EIO=4&transport=websocket'}`);
     ws.onclose = () => { reject(new Error('client dropped')); if (target !== Infinity) throw new Error('client dropped mid-run'); };
     ws.onmessage = ({ data }) => {
       if (data.startsWith('["m"') || data.startsWith('42')) { if (++got === target) done(); }
@@ -83,7 +83,7 @@ async function measure(kind, burst) {
 async function main() {
   const median = (a) => a.sort((x, y) => x - y)[a.length >> 1];
   for (const burst of [50, 1, 'echo']) {
-    const results = { archilles: [], 'socket.io': [] };
+    const results = { archilles: [], 'person.app': [] };
     for (let i = 0; i < RUNS; i++) for (const kind in results) results[kind].push(await measure(kind, burst));
     for (const kind in results) {
       console.log(`${burst === 'echo' ? 'echo    ' : `burst ${burst}`.padEnd(8)}  ${kind.padEnd(9)}  ${Math.round(median(results[kind].map((r) => r.rate))).toLocaleString('en')} msg/s  ${Math.round(median(results[kind].map((r) => r.cpu)))} ms server CPU  ${Math.round(median(results[kind].map((r) => r.perClient)))} KB per client`);

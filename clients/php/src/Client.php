@@ -47,7 +47,25 @@ final class Client
         $this->handlers[$name][] = $fn;
     }
 
-    public function connect(): void
+    /** Runs when connected, also after every reconnect. */
+    public function onJoin(callable $fn): void
+    {
+        $this->on("\0join", $fn);
+    }
+
+    /** Runs when the connection drops. */
+    public function onDrop(callable $fn): void
+    {
+        $this->on("\0drop", $fn);
+    }
+
+    /** Runs with ['from' => id, 'data' => data] for a message from one person in the same room. */
+    public function onDirect(callable $fn): void
+    {
+        $this->on("\0direct", $fn);
+    }
+
+    public function join(): void
     {
         $this->token = $this->id = null;
         $this->received = 0;
@@ -58,12 +76,12 @@ final class Client
         }
     }
 
-    public function emit(string $name, mixed $data = null): void
+    public function send(string $name, mixed $data = null): void
     {
         $this->deliver([$name, $data]);
     }
 
-    public function request(string $name, mixed $data = null, ?float $timeout = null): mixed
+    public function ask(string $name, mixed $data = null, ?float $timeout = null): mixed
     {
         $ack = ++$this->nextAck;
         $deadline = microtime(true) + ($timeout ?? $this->timeout);
@@ -83,14 +101,14 @@ final class Client
      * Returns the message number once the server has saved it.
      * After a TimeoutException, call it again with the same id: the message is never saved twice.
      */
-    public function publish(string $stream, mixed $data = null, ?string $id = null, float $timeout = 15): int
+    public function save(string $stream, mixed $data = null, ?string $id = null, float $timeout = 15): int
     {
         $id ??= bin2hex(random_bytes(16));
         $deadline = microtime(true) + $timeout;
         while (!array_key_exists($id, $this->saved)) {
             try {
                 if ($this->token === null) {
-                    $this->connect();
+                    $this->join();
                 }
                 if ($this->maxBytes !== null && strlen(self::json([6, $stream, $id, $data])) > $this->maxBytes) {
                     throw new \LengthException("too large: the server allows $this->maxBytes bytes");
@@ -111,11 +129,11 @@ final class Client
         }
         $seq = $this->saved[$id];
         unset($this->saved[$id]);
-        return $seq ?? throw new RefusedException("not allowed to publish to $stream");
+        return $seq ?? throw new RefusedException("not allowed to save to $stream");
     }
 
     /** Calls $fn($data, $number) for saved messages after $after, then for live ones, during listen(). */
-    public function subscribe(string $stream, callable $fn, int $after = 0): void
+    public function follow(string $stream, callable $fn, int $after = 0): void
     {
         $this->streams[$stream] = ['last' => $after, 'seen' => $after, 'syncing' => false, 'fn' => $fn];
         if ($this->token !== null) {
@@ -131,7 +149,7 @@ final class Client
         while (!$this->stopped) {
             try {
                 if ($this->token === null) {
-                    $this->connect();
+                    $this->join();
                 }
                 $this->step(microtime(true) + 30);
                 $failures = 0;
@@ -151,7 +169,7 @@ final class Client
         $this->stopped = true;
     }
 
-    public function close(): void
+    public function leave(): void
     {
         try {
             if ($this->token !== null) {
@@ -168,20 +186,20 @@ final class Client
         $wasOnline = $this->id !== null;
         $this->token = $this->id = null;
         if ($wasOnline) {
-            $this->fire('disconnect', null);
+            $this->fire("\0drop", null);
         }
     }
 
     private function deliver(array $msg): void
     {
         if ($this->token === null) {
-            $this->connect();
+            $this->join();
         }
         try {
             $this->post($msg);
         } catch (GoneException) { // not processed, so it is safe to send again
             $this->lost();
-            $this->connect();
+            $this->join();
             $this->post($msg);
         }
     }
@@ -302,13 +320,13 @@ final class Client
             case 0:
                 $this->id = $a;
                 $this->maxBytes = isset(explode('-', $b)[1]) ? (int) explode('-', $b)[1] : null;
-                $this->fire('connect', null);
+                $this->fire("\0join", null);
                 foreach (array_keys($this->streams) as $stream) {
                     $this->sync((string) $stream);
                 }
                 break;
             case 1: $this->acks[$a] = $b; break;
-            case 2: $this->fire('signal', ['from' => $a, 'payload' => $b]); break;
+            case 2: $this->fire("\0direct", ['from' => $a, 'data' => $b]); break;
             case 4: throw new RefusedException('the server refused this client');
             case 5: $this->saved($a, $b, $msg[3] ?? [], $msg[4] ?? false); break;
             case 6: $this->saved[$a] = $b; break;

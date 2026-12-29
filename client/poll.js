@@ -1,4 +1,4 @@
-// HTTP long-polling with the small part of the WebSocket interface that index.js uses.
+// HTTP long-polling with the small part of the browser's connection interface that index.js uses.
 // Restores order and lost responses itself: each poll says how many messages have arrived.
 const toWire = (raw) => {
   if (typeof raw === 'string') return raw;
