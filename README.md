@@ -39,7 +39,7 @@ go get github.com/Ibeneme/archilles/clients/go@v0.3.0
 
 ```bash
 composer config repositories.archilles vcs https://github.com/Ibeneme/archilles
-composer require ibeneme/archilles:^0.2
+composer require ibeneme/archilles:^0.3
 ```
 
 **Ruby and Rails**, Ruby 3.1 or newer, in your Gemfile:
