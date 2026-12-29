@@ -228,6 +228,10 @@ The example is a chat at http://127.0.0.1:8080. Open it in two tabs.
 
 With one broadcast at a time, both servers spend most of their time in the operating system's send call, one per client, so neither can be much faster there. Measure your own traffic before you switch.
 
+## Made by
+
+[Ibeneme](https://github.com/Ibeneme) at [Boring Thinkers](https://www.boringthinkers.com), a software engineering studio.
+
 ## License
 
 MIT
