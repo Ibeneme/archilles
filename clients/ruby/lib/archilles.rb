@@ -55,7 +55,9 @@ module Archilles
       deadline = now + timeout
       deliver([name, data, ack])
       step(deadline) until @acks.key?(ack)
-      @acks.delete(ack)
+      value = @acks.delete(ack)
+      raise value if value.is_a?(Error)
+      value
     end
 
     # Returns the message number once the server has saved it.
@@ -64,6 +66,9 @@ module Archilles
       deadline = now + timeout
       until @saved.key?(id)
         begin
+          connect unless @token
+          size = JSON.generate([6, stream, id, data]).bytesize
+          raise ArgumentError, "too large: the server allows #{@max} bytes" if @max && size > @max
           deliver([6, stream, id, data])
           retry_at = [now + 5, deadline].min
           step(retry_at) until @saved.key?(id)
@@ -215,6 +220,7 @@ module Archilles
         deliver([1, b, value]) if msg.size > 2 && @handlers.key?(kind)
       when 0
         @id = a
+        @max = b[/-(\d+)/, 1]&.to_i
         fire("connect", nil)
         @streams.each_key { |s| sync(s) }
       when 1 then @acks[a] = b
@@ -222,6 +228,7 @@ module Archilles
       when 4 then raise Refused, "the server refused this client"
       when 5 then saved(a, b, c, d)
       when 6 then @saved[a] = b
+      when 8 then @acks[a] = Error.new(b)
       end
     end
 

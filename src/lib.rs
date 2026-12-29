@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -31,14 +31,75 @@ const DEAD_AFTER: Duration = Duration::from_secs(45);
 const POLL_WAIT: Duration = Duration::from_secs(20);
 const POLL_GRACE: Duration = Duration::from_secs(30); // allowed gap between two polls
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+const CLOSE_WITHIN: Duration = Duration::from_secs(5); // a disconnected client gets this long to read what is left
 const WRITE_CHUNK: usize = 64 * 1024;
+const MAX_EVENTS: usize = 16 * 1024; // messages waiting for JavaScript, a long one counts more. Beyond it, reading stops
+const BATCH: usize = 1024; // events JavaScript gets at once. index.js has the same number
+const POLL_BURST: usize = 64; // an HTTP client only asks once per round trip, so it may fall this many times further behind
 
-#[napi(object)]
-pub struct Event {
-    pub kind: String, // "open" | "message" | "signal" | "close"
-    pub id: String,
-    pub data: String, // open: request path; message and signal: JSON text
-    pub bin: Option<Buffer>,
+struct Event {
+    kind: u32, // OPEN, MESSAGE, SIGNAL or GONE
+    id: String,
+    data: String, // open: JSON [path, ip, headers]; message and signal: JSON text
+    bin: Option<Vec<u8>>,
+}
+
+const OPEN: u32 = 0;
+const MESSAGE: u32 = 1;
+const SIGNAL: u32 = 2;
+const GONE: u32 = 3;
+
+impl Event {
+    fn weight(&self) -> usize {
+        1 + (self.data.len() + self.bin.as_ref().map_or(0, |b| b.len())) / 4096
+    }
+}
+
+// What waits for JavaScript. It is handed over in groups: one call per message cost more than the message.
+struct Events {
+    list: Mutex<Vec<Event>>,
+    weight: AtomicUsize,
+    drained: Notify,
+}
+
+impl Events {
+    fn take(&self) -> Vec<Event> {
+        let batch = {
+            let mut list = self.list.lock().unwrap();
+            if list.len() > BATCH {
+                let rest = list.split_off(BATCH);
+                std::mem::replace(&mut *list, rest)
+            } else {
+                std::mem::take(&mut *list)
+            }
+        };
+        let weight = batch.iter().map(Event::weight).sum();
+        if self.weight.fetch_sub(weight, Ordering::Relaxed) >= MAX_EVENTS / 2 {
+            self.drained.notify_waiters();
+        }
+        batch
+    }
+}
+
+// Becomes a flat JavaScript array, four items per event, at the moment JavaScript is ready for it.
+pub struct Batch(Arc<Events>);
+
+impl ToNapiValue for Batch {
+    unsafe fn to_napi_value(env: napi::sys::napi_env, batch: Self) -> Result<napi::sys::napi_value> {
+        let events = batch.0.take();
+        let owner = Env::from_raw(env);
+        let mut array = owner.create_array(events.len() as u32 * 4)?;
+        for (i, e) in events.into_iter().enumerate() {
+            let at = i as u32 * 4;
+            array.set(at, e.kind)?;
+            array.set(at + 1, e.id)?;
+            array.set(at + 2, e.data)?;
+            if let Some(bin) = e.bin {
+                array.set(at + 3, Buffer::from(bin))?;
+            }
+        }
+        unsafe { ToNapiValue::to_napi_value(env, array) }
+    }
 }
 
 #[napi(object)]
@@ -48,10 +109,12 @@ pub struct Options {
     pub max_per_second: u32,
     pub max_message: u32,
     pub max_queue: u32,
+    pub max_queue_bytes: u32,
     pub recover_ms: u32,
+    pub max_clients: u32,
 }
 
-type Emit = ThreadsafeFunction<Event, (), Event, Status, false>;
+type Emit = ThreadsafeFunction<Batch, (), Batch, Status, false>;
 
 const TEXT: u8 = 1;
 const BINARY: u8 = 2;
@@ -116,6 +179,8 @@ struct Out {
     buf: VecDeque<Frame>,
     base: u64,
     cursor: u64,
+    held: usize,    // bytes in `buf`
+    waiting: usize, // bytes in `buf` from `cursor` on
     epoch: u64, // changes each time a connection takes over the session
     conn: Option<Conn>,
     greeted: bool,
@@ -124,13 +189,15 @@ struct Out {
 
 struct Peer {
     id: String,
-    token: String, // secret that lets the client resume this session
+    token: String, // secret that lets the client resume this session, then the largest message it may send
     polling: bool,
     rooms: DashSet<String>,
     out: Mutex<Out>,
     wake: Notify,
     dirty: AtomicBool, // already waiting for the sender
+    banned: AtomicBool, // the server disconnected it, so nothing it sends counts any more
     rate: Mutex<(Instant, u32)>,
+    posting: tokio::sync::Mutex<()>, // one POST at a time
 }
 
 impl Peer {
@@ -149,10 +216,10 @@ impl Peer {
                 return None; // some missed messages are gone
             }
             while o.base < n {
-                o.buf.pop_front();
-                o.base += 1;
+                o.pop();
             }
             o.cursor = n;
+            o.waiting = o.held;
         }
         let (tx, rx) = oneshot::channel();
         // The greeting goes in under the same lock, so nothing can be written before it.
@@ -162,11 +229,12 @@ impl Peer {
         Some((rx, o.epoch))
     }
 
-    fn take(&self, keep: usize) -> Vec<Frame> {
+    fn take(&self, keep: Keep) -> Vec<Frame> {
         let mut o = self.out();
         let from = (o.cursor - o.base) as usize;
         let new = o.buf.range(from..).cloned().collect();
         o.cursor = o.base + o.buf.len() as u64;
+        o.waiting = 0;
         o.forget(keep);
         new
     }
@@ -174,12 +242,15 @@ impl Peer {
     // Ping, pong and the greeting of a resumed session are not numbered.
     fn control(&self, frame: Frame) {
         if let Some(conn) = &mut self.out().conn {
-            conn.unsent.extend_from_slice(&frame.wire);
+            // A client that pings without reading the answers must not fill the memory.
+            if conn.unsent.len() < 2 * WRITE_CHUNK {
+                conn.unsent.extend_from_slice(&frame.wire);
+            }
         }
     }
 
     // Writes as much as the socket takes right now, joining small messages into one system call.
-    fn flush(&self, keep: usize) -> Flushed {
+    fn flush(&self, keep: Keep) -> Flushed {
         let mut guard = self.out();
         let o = &mut *guard;
         loop {
@@ -197,10 +268,12 @@ impl Peer {
                 if waiting == 1 {
                     single = Some(o.buf[from].clone()); // no copy for the common case
                     o.cursor += 1;
+                    o.waiting = 0;
                 } else {
                     for frame in o.buf.range(from..) {
                         unsent.extend_from_slice(&frame.wire);
                         o.cursor += 1;
+                        o.waiting -= frame.wire.len();
                         if unsent.len() >= WRITE_CHUNK {
                             break;
                         }
@@ -231,13 +304,42 @@ impl Peer {
 }
 
 impl Out {
-    // Drops sent messages beyond the newest `keep`.
-    fn forget(&mut self, keep: usize) {
-        while self.base < self.cursor && self.buf.len() > keep {
-            self.buf.pop_front();
+    fn push(&mut self, frame: Frame) {
+        self.held += frame.wire.len();
+        self.waiting += frame.wire.len();
+        self.buf.push_back(frame);
+    }
+
+    fn pop(&mut self) {
+        if let Some(frame) = self.buf.pop_front() {
+            self.held -= frame.wire.len();
             self.base += 1;
         }
     }
+
+    // Drops sent messages beyond the newest `keep`.
+    fn forget(&mut self, keep: Keep) {
+        while self.base < self.cursor && (self.buf.len() > keep.messages || self.held > keep.bytes) {
+            self.pop();
+        }
+    }
+
+    // One message may always wait, however large.
+    fn is_full(&self, frame: &Frame, opt: &Options, polling: bool) -> bool {
+        let count = self.base + self.buf.len() as u64 - self.cursor;
+        count >= max_count(opt, polling) as u64 || (count > 0 && self.waiting + frame.wire.len() > opt.max_queue_bytes as usize)
+    }
+}
+
+fn max_count(opt: &Options, polling: bool) -> usize {
+    opt.max_queue as usize * if polling { POLL_BURST } else { 1 }
+}
+
+// How many sent messages to hold in case the client asks for them again.
+#[derive(Clone, Copy)]
+struct Keep {
+    messages: usize,
+    bytes: usize,
 }
 
 struct Hub {
@@ -248,13 +350,26 @@ struct Hub {
     dirty: Mutex<Vec<Arc<Peer>>>,
     sender: Notify,
     emit: RwLock<Option<Emit>>, // None once the server is closed
+    events: Arc<Events>,
+    draining: AtomicBool, // shutting down: nobody new
+    received: AtomicU64,
+    sent: AtomicU64,
 }
 
 impl Hub {
-    fn notify(&self, kind: &str, id: &str, data: String, bin: Option<Buffer>) {
+    fn notify(&self, kind: u32, id: &str, data: String, bin: Option<Vec<u8>>) {
         if let Some(emit) = &*self.emit.read().unwrap() {
-            let event = Event { kind: kind.into(), id: id.into(), data, bin };
-            emit.call(event, ThreadsafeFunctionCallMode::NonBlocking);
+            let event = Event { kind, id: id.into(), data, bin };
+            self.events.weight.fetch_add(event.weight(), Ordering::Relaxed);
+            let first = {
+                let mut list = self.events.list.lock().unwrap();
+                list.push(event);
+                list.len() == 1
+            };
+            // Otherwise a call is already on its way, or JavaScript is taking the rest of a large batch.
+            if first {
+                emit.call(Batch(self.events.clone()), ThreadsafeFunctionCallMode::NonBlocking);
+            }
         }
     }
 
@@ -266,26 +381,32 @@ impl Hub {
         Duration::from_millis(self.opt.recover_ms.into())
     }
 
-    // How many sent messages to hold in case the client asks for them again.
-    fn keep(&self, peer: &Peer) -> usize {
-        if peer.polling || self.opt.recover_ms > 0 { self.opt.max_queue as usize } else { 0 }
+    fn keep(&self, peer: &Peer) -> Keep {
+        let messages = if peer.polling || self.opt.recover_ms > 0 { max_count(&self.opt, peer.polling) } else { 0 };
+        Keep { messages, bytes: self.opt.max_queue_bytes as usize }
     }
 
-    fn open(&self, path: &str, polling: bool) -> Arc<Peer> {
-        let out = Out { buf: VecDeque::new(), base: 0, cursor: 0, epoch: 0, conn: None, greeted: false, dead: false };
+    fn is_crowded(&self) -> bool {
+        self.draining.load(Ordering::Relaxed) || self.peers.len() >= self.opt.max_clients as usize
+    }
+
+    fn open(&self, request: String, polling: bool) -> Arc<Peer> {
+        let out = Out { buf: VecDeque::new(), base: 0, cursor: 0, held: 0, waiting: 0, epoch: 0, conn: None, greeted: false, dead: false };
         let peer = Arc::new(Peer {
             id: format!("{:016x}", rand::random::<u64>()),
-            token: format!("{:032x}", rand::random::<u128>()),
+            token: format!("{:032x}-{}", rand::random::<u128>(), self.opt.max_message),
             polling,
             rooms: DashSet::new(),
             out: Mutex::new(out),
             wake: Notify::new(),
             dirty: AtomicBool::new(false),
+            banned: AtomicBool::new(false),
             rate: Mutex::new((Instant::now(), 0)),
+            posting: tokio::sync::Mutex::new(()),
         });
         self.peers.insert(peer.id.clone(), peer.clone());
         self.tokens.insert(peer.token.clone(), peer.clone());
-        self.notify("open", &peer.id, path.into(), None);
+        self.notify(OPEN, &peer.id, request, None);
         peer
     }
 
@@ -301,7 +422,7 @@ impl Hub {
             self.leave(peer, &room);
         }
         if self.peers.remove(&peer.id).is_some() {
-            self.notify("close", &peer.id, String::new(), None);
+            self.notify(GONE, &peer.id, String::new(), None);
         }
     }
 
@@ -327,20 +448,28 @@ impl Hub {
 
     // Never blocks. A client that cannot keep up is disconnected. Call `sender.notify_one()` afterwards.
     fn queue(&self, peer: &Arc<Peer>, frame: Frame) {
+        let mut o = peer.out();
+        if !peer.polling && o.is_full(&frame, &self.opt, false) {
+            // Perhaps only a burst: write what the socket takes before giving up on the client.
+            drop(o);
+            peer.flush(self.keep(peer));
+            peer.wake.notify_one();
+            o = peer.out();
+        }
         let full = {
-            let mut o = peer.out();
             if o.dead {
                 return;
             }
-            let waiting = o.base + o.buf.len() as u64 - o.cursor;
             // Nobody will ever read a close message on a dropped WebSocket session.
             let unread_close = frame.op == CLOSE && o.conn.is_none() && !peer.polling;
-            let full = waiting >= self.opt.max_queue.into() || unread_close;
+            let full = o.is_full(&frame, &self.opt, peer.polling) || unread_close;
             if !full {
-                o.buf.push_back(frame);
+                self.sent.fetch_add(1, Ordering::Relaxed);
+                o.push(frame);
             }
             full
         };
+        drop(o);
         if full {
             self.destroy(peer);
         } else if peer.polling {
@@ -362,6 +491,7 @@ impl Hub {
     }
 
     // One task writes to all clients: waking a task per client cost more than the writing itself.
+    // Sharing large broadcasts between threads was slower: the system's send call does not get cheaper.
     async fn run_sender(&self) {
         loop {
             self.sender.notified().await;
@@ -391,26 +521,42 @@ impl Hub {
         self.rooms.remove_if(room, |_, m| m.is_empty());
     }
 
+    // Waits while the client is over its rate limit or JavaScript is behind. Not reading makes the client wait too.
+    async fn throttle(&self, peer: &Peer) {
+        loop {
+            let wait = {
+                let mut rate = peer.rate.lock().unwrap();
+                let age = rate.0.elapsed();
+                if age >= Duration::from_secs(1) {
+                    *rate = (Instant::now(), 0);
+                }
+                if rate.1 < self.opt.max_per_second.max(1) {
+                    rate.1 += 1;
+                    break;
+                }
+                Duration::from_secs(1) - age
+            };
+            tokio::time::sleep(wait).await;
+        }
+        while self.events.weight.load(Ordering::Relaxed) >= MAX_EVENTS {
+            let _ = timeout(Duration::from_secs(1), self.events.drained.notified()).await;
+        }
+    }
+
     // False means the client broke a limit and must go.
     fn incoming(&self, peer: &Arc<Peer>, msg: Message) -> bool {
-        {
-            let mut rate = peer.rate.lock().unwrap();
-            if rate.0.elapsed() >= Duration::from_secs(1) {
-                *rate = (Instant::now(), 0);
-            }
-            rate.1 += 1;
-            if rate.1 > self.opt.max_per_second {
-                return false;
-            }
+        if peer.banned.load(Ordering::Relaxed) {
+            return true; // the close message is on its way
         }
+        self.received.fetch_add(1, Ordering::Relaxed);
         if msg.len() > self.opt.max_message as usize {
             return false;
         }
         match msg {
             Message::Text(t) if t.starts_with("[3]") => self.push(peer, Frame::text("[3]")),
             Message::Text(t) if t.starts_with("[2,") => self.signal(peer, &t),
-            Message::Text(t) => self.notify("message", &peer.id, t.to_string(), None),
-            Message::Binary(b) => self.notify("message", &peer.id, String::new(), Some(b.to_vec().into())),
+            Message::Text(t) => self.notify(MESSAGE, &peer.id, t.to_string(), None),
+            Message::Binary(b) => self.notify(MESSAGE, &peer.id, String::new(), Some(b.to_vec())),
             Message::Ping(data) => {
                 peer.control(Frame::new(PONG, &data));
                 peer.wake.notify_one();
@@ -424,11 +570,12 @@ impl Hub {
     fn signal(&self, from: &Peer, text: &str) {
         let Ok(Value::Array(a)) = serde_json::from_str::<Value>(text) else { return };
         let [_, Value::String(to), payload] = a.as_slice() else { return };
-        let rooms: Vec<String> = from.rooms.iter().map(|r| r.key().clone()).collect();
+        // Only rooms the application chose. Everyone shares the internal ones, which have no leading slash.
+        let rooms: Vec<String> = from.rooms.iter().filter(|r| r.starts_with('/')).map(|r| r.key().clone()).collect();
         if self.peers.contains_key(to) {
             self.relay(&from.id, to, &rooms, payload);
         } else if !rooms.is_empty() {
-            self.notify("signal", &from.id, json!([from.id, to, rooms, payload]).to_string(), None);
+            self.notify(SIGNAL, &from.id, json!([from.id, to, rooms, payload]).to_string(), None);
         }
     }
 
@@ -471,7 +618,7 @@ async fn run_ws(
     hub: Arc<Hub>,
     mut source: WebSocketStream<ReadSide>,
     socket: Arc<OwnedWriteHalf>,
-    path: String,
+    request: String,
     resume: Option<(String, u64)>,
 ) {
     let resumed = resume.and_then(|(token, n)| {
@@ -485,7 +632,7 @@ async fn run_ws(
     let (peer, (mut kicked, epoch)) = match resumed {
         Some(r) => r,
         None => {
-            let peer = hub.open(&path, false);
+            let peer = hub.open(request, false);
             let Some(a) = peer.attach(None, Some(socket.clone()), || hub.hello(&peer, false)) else { return };
             (peer, a)
         }
@@ -516,6 +663,7 @@ async fn run_ws(
             match timeout(DEAD_AFTER, source.next()).await {
                 Ok(Some(Ok(Message::Close(_)))) => return true,
                 Ok(Some(Ok(msg))) => {
+                    hub.throttle(&peer).await;
                     if !hub.incoming(&peer, msg) {
                         return true;
                     }
@@ -575,6 +723,7 @@ async fn poll(hub: Arc<Hub>, peer: Arc<Peer>, received: u64) -> Option<Value> {
 }
 
 async fn receive_post(hub: &Hub, peer: &Arc<Peer>, body: Incoming) -> Option<()> {
+    let _turn = peer.posting.lock().await; // before the body, so waiting requests hold no memory
     // Room for one message of the largest size after JSON escaping or base64, plus a small batch before it.
     let body = Limited::new(body, hub.opt.max_message as usize * 4 + 256 * 1024);
     let bytes = timeout(HTTP_TIMEOUT, body.collect()).await.ok()?.ok()?.to_bytes();
@@ -584,6 +733,7 @@ async fn receive_post(hub: &Hub, peer: &Arc<Peer>, body: Incoming) -> Option<()>
             Value::String(s) => Message::text(s.as_str()),
             other => Message::binary(BASE64.decode(other.get("b")?.as_str()?.as_bytes()).ok()?),
         };
+        hub.throttle(peer).await;
         if !hub.incoming(peer, msg) {
             hub.destroy(peer);
             return None;
@@ -603,7 +753,20 @@ fn reply(status: StatusCode, body: String) -> Response<Full<Bytes>> {
         .unwrap()
 }
 
-async fn http(hub: Arc<Hub>, mut req: Request<Incoming>) -> Response<Full<Bytes>> {
+// What JavaScript needs to decide who this is: [path, ip, headers].
+fn describe(req: &Request<Incoming>, path: &str, ip: &str) -> String {
+    let mut headers = serde_json::Map::new();
+    for name in req.headers().keys() {
+        let values: Vec<_> = req.headers().get_all(name).iter().map(|v| String::from_utf8_lossy(v.as_bytes())).collect();
+        headers.insert(name.as_str().into(), values.join(if name == header::COOKIE { "; " } else { ", " }).into());
+    }
+    json!([path, ip, headers]).to_string()
+}
+
+async fn http(hub: Arc<Hub>, mut req: Request<Incoming>, ip: String) -> Response<Full<Bytes>> {
+    if hub.emit.read().unwrap().is_none() {
+        return reply(StatusCode::SERVICE_UNAVAILABLE, "[]".into()); // closed, but this connection was still open
+    }
     let path = req.uri().path_and_query().map_or("/", |p| p.as_str()).to_string();
     // _oxi is "poll" to start polling, or "<token>.<messages received>" to continue a session.
     let control = req.uri().query().unwrap_or("").split('&').find_map(|p| p.strip_prefix("_oxi=")).unwrap_or("").to_string();
@@ -617,6 +780,11 @@ async fn http(hub: Arc<Hub>, mut req: Request<Incoming>) -> Response<Full<Bytes>
             return reply(StatusCode::BAD_REQUEST, String::new());
         }
         let resume = received.map(|n| (token.to_string(), n));
+        let returning = resume.as_ref().is_some_and(|(token, _)| hub.tokens.contains_key(token));
+        if !returning && hub.is_crowded() {
+            return reply(StatusCode::SERVICE_UNAVAILABLE, String::new());
+        }
+        let request = describe(&req, &path, &ip);
         let upgrade = hyper::upgrade::on(&mut req);
         tokio::spawn(async move {
             let Ok(Ok(upgraded)) = timeout(HTTP_TIMEOUT, upgrade).await else { return };
@@ -630,7 +798,7 @@ async fn http(hub: Arc<Hub>, mut req: Request<Incoming>) -> Response<Full<Bytes>
             let (read, write) = parts.io.into_inner().into_split();
             let read = ReadSide(read);
             let ws = WebSocketStream::from_partially_read(read, parts.read_buf.to_vec(), Role::Server, Some(config)).await;
-            run_ws(hub, ws, Arc::new(write), path, resume).await;
+            run_ws(hub, ws, Arc::new(write), request, resume).await;
         });
         return Response::builder()
             .status(StatusCode::SWITCHING_PROTOCOLS)
@@ -641,9 +809,19 @@ async fn http(hub: Arc<Hub>, mut req: Request<Incoming>) -> Response<Full<Bytes>
             .unwrap();
     }
 
+    if req.method() == Method::GET && path == "/healthz" {
+        return match hub.draining.load(Ordering::Relaxed) {
+            false => reply(StatusCode::OK, "\"ok\"".into()),
+            true => reply(StatusCode::SERVICE_UNAVAILABLE, "\"shutting down\"".into()),
+        };
+    }
+
     let gone = || reply(StatusCode::NOT_FOUND, "[]".into());
     if req.method() == Method::GET && control == "poll" {
-        let peer = hub.open(&path, true);
+        if hub.is_crowded() {
+            return reply(StatusCode::SERVICE_UNAVAILABLE, "[]".into());
+        }
+        let peer = hub.open(describe(&req, &path, &ip), true);
         return poll(hub, peer, 0).await.map_or_else(gone, |v| reply(StatusCode::OK, v.to_string()));
     }
     let Some(peer) = hub.tokens.get(token).map(|p| p.clone()).filter(|p| p.polling) else { return gone() };
@@ -657,6 +835,13 @@ async fn http(hub: Arc<Hub>, mut req: Request<Incoming>) -> Response<Full<Bytes>
         _ => None,
     };
     ok.map_or_else(gone, |v| reply(StatusCode::OK, v))
+}
+
+#[napi(object)]
+pub struct Counts {
+    pub clients: u32,
+    pub received: f64,
+    pub sent: f64,
 }
 
 #[napi]
@@ -688,13 +873,17 @@ pub async fn listen(opt: Options, on_event: Emit) -> Result<Server> {
         dirty: Mutex::new(Vec::new()),
         sender: Notify::new(),
         emit: RwLock::new(Some(on_event)),
+        events: Arc::new(Events { list: Mutex::new(Vec::new()), weight: AtomicUsize::new(0), drained: Notify::new() }),
+        draining: AtomicBool::new(false),
+        received: AtomicU64::new(0),
+        sent: AtomicU64::new(0),
     });
     let shared = hub.clone();
     let sending = hub.clone();
     let sender = tokio::spawn(async move { sending.run_sender().await });
     let accept = tokio::spawn(async move {
         loop {
-            let Ok((stream, _)) = listener.accept().await else {
+            let Ok((stream, address)) = listener.accept().await else {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             };
@@ -702,7 +891,7 @@ pub async fn listen(opt: Options, on_event: Emit) -> Result<Server> {
             let hub = shared.clone();
             let service = hyper::service::service_fn(move |req| {
                 let hub = hub.clone();
-                async move { Ok::<_, Infallible>(http(hub, req).await) }
+                async move { Ok::<_, Infallible>(http(hub, req, address.ip().to_string()).await) }
             });
             let connection = hyper::server::conn::http1::Builder::new()
                 .timer(TokioTimer::new())
@@ -744,6 +933,15 @@ impl Server {
         self.hub.send(&id, frame(data));
     }
 
+    // Many text messages in one call, which costs far less than a call each: "id message\nid message".
+    // JSON text never holds a raw newline.
+    #[napi]
+    pub fn send_all(&self, lines: String) {
+        for (id, text) in lines.split('\n').filter_map(|l| l.split_once(' ')) {
+            self.hub.send(id, Frame::text(text));
+        }
+    }
+
     #[napi]
     pub fn join(&self, id: String, room: String) {
         if let Some(p) = self.hub.peer(&id) {
@@ -780,6 +978,35 @@ impl Server {
         }
     }
 
+    #[napi]
+    pub fn members(&self, room: String) -> Vec<String> {
+        self.hub.rooms.get(&room).map_or_else(Vec::new, |m| m.iter().map(|p| p.key().clone()).collect())
+    }
+
+    #[napi]
+    pub fn count(&self, room: String) -> u32 {
+        self.hub.rooms.get(&room).map_or(0, |m| m.len() as u32)
+    }
+
+    #[napi]
+    pub fn counts(&self) -> Counts {
+        let read = |n: &AtomicU64| n.load(Ordering::Relaxed) as f64;
+        Counts { clients: self.hub.peers.len() as u32, received: read(&self.hub.received), sent: read(&self.hub.sent) }
+    }
+
+    // Takes no new clients. The ones here stay connected.
+    #[napi]
+    pub fn drain(&self) {
+        self.hub.draining.store(true, Ordering::Relaxed);
+        self.tasks[0].abort();
+    }
+
+    // The next events, when a batch was full.
+    #[napi(ts_return_type = "unknown[]")]
+    pub fn take(&self) -> Batch {
+        Batch(self.hub.events.clone())
+    }
+
     // Starts writing what hello, send, publish and disconnect have queued.
     #[napi]
     pub fn flush(&self) {
@@ -796,7 +1023,15 @@ impl Server {
 
     #[napi]
     pub fn disconnect(&self, id: String) {
-        self.hub.send(&id, Frame::new(CLOSE, &[]));
+        let Some(p) = self.hub.peer(&id) else { return };
+        p.banned.store(true, Ordering::Relaxed);
+        self.hub.queue(&p, Frame::new(CLOSE, &[]));
+        // The close message waits behind the rest, so a client that does not read would never get it.
+        let hub = self.hub.clone();
+        napi::bindgen_prelude::spawn(async move {
+            tokio::time::sleep(CLOSE_WITHIN).await;
+            hub.destroy(&p);
+        });
     }
 
     #[napi]

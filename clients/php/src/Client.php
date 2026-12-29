@@ -32,6 +32,7 @@ final class Client
     private array $saved = [];
     private array $streams = [];
     private array $inbox = [];
+    private ?int $maxBytes = null;
     private \CurlHandle $curl;
 
     public function __construct(string $url, private float $timeout = 5)
@@ -72,6 +73,9 @@ final class Client
         }
         $value = $this->acks[$ack];
         unset($this->acks[$ack]);
+        if ($value instanceof ArchillesException) {
+            throw $value;
+        }
         return $value;
     }
 
@@ -85,6 +89,12 @@ final class Client
         $deadline = microtime(true) + $timeout;
         while (!array_key_exists($id, $this->saved)) {
             try {
+                if ($this->token === null) {
+                    $this->connect();
+                }
+                if ($this->maxBytes !== null && strlen(self::json([6, $stream, $id, $data])) > $this->maxBytes) {
+                    throw new \LengthException("too large: the server allows $this->maxBytes bytes");
+                }
                 $this->deliver([6, $stream, $id, $data]);
                 $retryAt = min(microtime(true) + 5, $deadline);
                 while (!array_key_exists($id, $this->saved)) {
@@ -291,6 +301,7 @@ final class Client
         switch ($kind) {
             case 0:
                 $this->id = $a;
+                $this->maxBytes = isset(explode('-', $b)[1]) ? (int) explode('-', $b)[1] : null;
                 $this->fire('connect', null);
                 foreach (array_keys($this->streams) as $stream) {
                     $this->sync((string) $stream);
@@ -301,6 +312,7 @@ final class Client
             case 4: throw new RefusedException('the server refused this client');
             case 5: $this->saved($a, $b, $msg[3] ?? [], $msg[4] ?? false); break;
             case 6: $this->saved[$a] = $b; break;
+            case 8: $this->acks[$a] = new ArchillesException($b); break;
         }
     }
 

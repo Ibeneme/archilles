@@ -23,6 +23,7 @@ async function start(t, options = {}, onSocket = () => {}) {
   io.on('connection', (s) => {
     s.on('join', (room, reply) => { s.join(room); reply('ok'); });
     s.on('echo', (data, reply) => reply(data));
+    s.on('fail', () => { throw new Error('expected by test'); });
     onSocket(s);
   });
   return io;

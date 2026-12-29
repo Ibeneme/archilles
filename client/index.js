@@ -9,14 +9,15 @@ const newId = () => globalThis.crypto?.randomUUID?.()
   ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}`;
 
 export function connect(url, {
-  WebSocketImpl = globalThis.WebSocket, fetchImpl = (...a) => globalThis.fetch(...a), transports = ['ws', 'poll'], queue = 64,
+  WebSocketImpl = globalThis.WebSocket, fetchImpl = (...a) => globalThis.fetch(...a), transports = ['ws', 'poll'], queue = 64, maxRetryMs = 10000,
 } = {}) {
   const handlers = new Map();
   const acks = new Map();
   const streams = new Map(); // name -> { last, seen, syncing, fn }
   const outbox = new Map(); // id -> { raw, sent, resolve, reject }
   const waiting = []; // sent once online
-  let link, retry = 0, pick = 0, nextAck = 1, stopped = false, reconnectTimer, pumpTimer, gap = 20, nextPump = 0;
+  let link, reopen, retry = 0, pick = 0, nextAck = 1, stopped = false, reconnectTimer, pumpTimer, gap = 20, nextPump = 0;
+  let maxBytes = Infinity;
   let token, received = 0; // lets the server resend what a dropped connection missed
 
   const fire = (name, ...args) => handlers.get(name)?.forEach((fn) => fn(...args));
@@ -42,7 +43,8 @@ export function connect(url, {
         const ackId = nextAck++;
         const raw = event(name, data, ackId);
         const t = setTimeout(() => { acks.delete(ackId); reject(new Error('timeout')); }, ms);
-        acks.set(ackId, (value) => { clearTimeout(t); acks.delete(ackId); resolve(value); });
+        const done = (fn) => (value) => { clearTimeout(t); acks.delete(ackId); fn(value); };
+        acks.set(ackId, { resolve: done(resolve), reject: done(reject) });
         if (!send(raw)) { clearTimeout(t); acks.delete(ackId); reject(new Error('offline')); }
       });
     },
@@ -62,20 +64,29 @@ export function connect(url, {
     publish(stream, data, { id = newId() } = {}) {
       return new Promise((resolve, reject) => {
         if (stopped) throw new Error('closed');
+        if (outbox.has(id)) throw new Error(`${id} is already being published`);
+        if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) throw new TypeError('saved messages must be JSON, not bytes');
         outbox.set(id, { raw: JSON.stringify([6, stream, id, data ?? null]), sent: 0, resolve, reject });
         pump();
       });
+    },
+    // For when you know the server is back. Checks the connection if there seems to be one.
+    reconnect() {
+      if (socket.id) link.send('[3]'); else reopen?.();
     },
     close() {
       stopped = true;
       clearTimeout(reconnectTimer);
       clearTimeout(pumpTimer);
-      for (const { reject } of outbox.values()) reject(new Error('closed'));
-      outbox.clear();
+      giveUp('closed');
       link.close();
     },
   };
 
+  function giveUp(reason) {
+    for (const { reject } of outbox.values()) reject(new Error(reason));
+    outbox.clear();
+  }
   function sync(stream) {
     const s = streams.get(stream);
     s.syncing = true;
@@ -101,7 +112,13 @@ export function connect(url, {
     if (!socket.id || !outbox.size) return;
     const now = Date.now();
     if (now < nextPump) { pumpTimer = setTimeout(pump, nextPump - now); return; }
-    for (const m of outbox.values()) {
+    for (const [id, m] of outbox) {
+      // The server would hang up, and again after every reconnect.
+      if (new TextEncoder().encode(m.raw).length > maxBytes) {
+        outbox.delete(id);
+        m.reject(new Error(`too large: the server allows ${maxBytes} bytes`));
+        continue;
+      }
       if (now - m.sent < RETRY_PUBLISH) continue;
       m.sent = now;
       link.send(m.raw);
@@ -113,6 +130,7 @@ export function connect(url, {
   }
 
   function open() {
+    reopen = undefined;
     const polling = transports[pick % transports.length] === 'poll';
     const resume = !polling && token ? `${url.includes('?') ? '&' : '?'}_oxi=${token}.${received}` : '';
     const mine = polling ? openPoll(url, fetchImpl) : new WebSocketImpl(url + resume);
@@ -130,13 +148,15 @@ export function connect(url, {
       pick = greeted ? 0 : pick + 1; // never got through: try the other way
       if (socket.id) { socket.id = null; fire('disconnect'); }
       if (stopped) return;
-      const wait = Math.min(10000, 250 * 2 ** retry++) * (0.5 + Math.random() / 2);
+      const wait = Math.min(maxRetryMs, 250 * 2 ** retry++) * (0.5 + Math.random() / 2);
+      reopen = () => { clearTimeout(reconnectTimer); retry = 0; open(); };
       reconnectTimer = setTimeout(open, wait);
     }
     // close() can wait a long time on a dead network, so do not depend on its event.
     function kill() { mine.close(); down(); }
 
     function hello([, id, newToken, resumed, limit]) {
+      maxBytes = Number(newToken.split('-')[1]) || Infinity;
       greeted = true;
       clearTimeout(opening);
       if (!resumed) received = 1;
@@ -163,7 +183,7 @@ export function connect(url, {
       pump();
     }
 
-    mine.onerror = () => {};
+    mine.onerror = down; // Node sends no close event when the server cannot be reached
     mine.onclose = down;
     mine.onmessage = ({ data }) => {
       if (over) return;
@@ -174,9 +194,10 @@ export function connect(url, {
       received++;
       if (typeof type === 'string') {
         fire(type, a, (value) => { if (b !== undefined) send(encode([1, b, value])); });
-      } else if (type === 1) acks.get(a)?.(b);
+      } else if (type === 1) acks.get(a)?.resolve(b);
       else if (type === 2) fire('signal', { from: a, payload: b });
-      else if (type === 4) { stopped = true; fire('refused'); }
+      else if (type === 8) acks.get(a)?.reject(new Error(b));
+      else if (type === 4) { stopped = true; giveUp('refused'); fire('refused'); }
       else if (type === 5) saved(a, b, c, d);
       else if (type === 6) {
         const m = outbox.get(a);

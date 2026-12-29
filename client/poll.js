@@ -55,7 +55,8 @@ export function openPoll(url, fetch) {
     try {
       while (out.length && !closed) {
         const batch = [];
-        for (let size = 0; out.length && size < 65536; size += batch.at(-1).length) batch.push(out.shift());
+        // At most one second of messages at the default rate limit, so the request does not time out.
+        for (let size = 0; out.length && size < 65536 && batch.length < 100; size += batch.at(-1).length) batch.push(out.shift());
         await call('post', { method: 'POST', body: JSON.stringify(batch.map(toWire)) }, 15000);
       }
     } catch { fail(); }

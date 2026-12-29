@@ -1,6 +1,6 @@
 import Foundation
 
-public enum ArchillesError: Error { case offline, timeout, refused, closed }
+public enum ArchillesError: Error { case offline, timeout, refused, closed, failed, tooLarge, notJSON, duplicate }
 
 /// Client for Archilles servers. See PROTOCOL.md. Connects and reconnects on its own.
 /// Data is what JSONSerialization accepts, or `Data` for bytes. Handlers run on the main queue.
@@ -24,7 +24,7 @@ public final class Archilles: @unchecked Sendable {
     private var waiting: [URLSessionWebSocketTask.Message] = []
     private var task: URLSessionWebSocketTask?
     private var currentId: String?, wasRecovered = false, token: String?
-    private var received = 0, nextAck = 1, retry = 0, gap = 0.02, stopped = false, pumping = false
+    private var received = 0, nextAck = 1, retry = 0, gap = 0.02, maxBytes = Int.max, stopped = false, pumping = false
 
     public init(_ url: URL, queue: Int = 64) {
         self.url = url
@@ -41,9 +41,10 @@ public final class Archilles: @unchecked Sendable {
         q.sync { handlers[name, default: []].append(fn) }
     }
 
-    /// Queued while offline. Returns false if the queue is full.
+    /// Queued while offline. Returns false if the queue is full or the data is not JSON, such as Double.nan.
     @discardableResult public func emit(_ name: String, _ data: Any? = nil) -> Bool {
-        q.sync { send(Self.encode([name, data ?? NSNull()])) }
+        guard let raw = Self.encode([name, data ?? NSNull()]) else { return false }
+        return q.sync { send(raw) }
     }
 
     public func request(_ name: String, _ data: Any? = nil, timeout: Double = 5) async throws -> Any {
@@ -51,8 +52,9 @@ public final class Archilles: @unchecked Sendable {
             q.async {
                 let ack = self.nextAck
                 self.nextAck += 1
+                guard let raw = Self.encode([name, data ?? NSNull(), ack]) else { return done.resume(throwing: ArchillesError.notJSON) }
                 self.acks[ack] = { self.acks[ack] = nil; done.resume(with: $0) }
-                if !self.send(Self.encode([name, data ?? NSNull(), ack])) { self.acks[ack]?(.failure(ArchillesError.offline)) }
+                if !self.send(raw) { self.acks[ack]?(.failure(ArchillesError.offline)) }
                 self.q.asyncAfter(deadline: .now() + timeout) { self.acks[ack]?(.failure(ArchillesError.timeout)) }
             }
         }
@@ -68,7 +70,7 @@ public final class Archilles: @unchecked Sendable {
 
     public func unsubscribe(_ stream: String) {
         q.async {
-            if self.streams.removeValue(forKey: stream) != nil, self.currentId != nil { self.write(Self.encode([7, stream])) }
+            if self.streams.removeValue(forKey: stream) != nil, self.currentId != nil { self.write(Self.encode([7, stream])!) }
         }
     }
 
@@ -77,7 +79,9 @@ public final class Archilles: @unchecked Sendable {
         try await withCheckedThrowingContinuation { done in
             q.async {
                 if self.stopped { return done.resume(throwing: ArchillesError.closed) }
-                self.outbox[id] = Unsaved(raw: Self.encode([6, stream, id, data]), sent: .distantPast) { done.resume(with: $0) }
+                if self.outbox[id] != nil { return done.resume(throwing: ArchillesError.duplicate) }
+                guard let raw = Self.encode([6, stream, id, data]) else { return done.resume(throwing: ArchillesError.notJSON) }
+                self.outbox[id] = Unsaved(raw: raw, sent: .distantPast) { done.resume(with: $0) }
                 self.order.append(id)
                 self.pump()
             }
@@ -88,9 +92,16 @@ public final class Archilles: @unchecked Sendable {
         q.async {
             self.stopped = true
             self.task?.cancel(with: .normalClosure, reason: nil)
-            for item in self.outbox.values { item.done(.failure(ArchillesError.closed)) }
-            self.outbox = [:]
+            self.giveUp(.closed)
         }
+    }
+
+    private func giveUp(_ error: ArchillesError) {
+        let unsaved = outbox.values
+        outbox = [:]
+        order = [] // together with outbox: pump() relies on it
+        unsaved.forEach { $0.done(.failure(error)) }
+        for ack in Array(acks.values) { ack(.failure(error)) }
     }
 
     private func send(_ raw: URLSessionWebSocketTask.Message) -> Bool {
@@ -164,7 +175,7 @@ public final class Archilles: @unchecked Sendable {
                 self.q.async {
                     if replied { return }
                     replied = true
-                    _ = self.send(Self.encode([1, ack!, value ?? NSNull()]))
+                    if let raw = Self.encode([1, ack!, value ?? NSNull()]) { _ = self.send(raw) } else { print("[archilles] reply is not JSON") }
                 }
             }
         }
@@ -174,6 +185,7 @@ public final class Archilles: @unchecked Sendable {
             if !wasRecovered { received = 1 }
             token = msg[2] as? String
             gap = 2 / (msg[4] as? Double ?? 100)
+            maxBytes = token?.split(separator: "-").dropFirst().first.flatMap { Int($0) } ?? .max
             retry = 0
             currentId = msg[1] as? String
             // Handlers run first on the main queue, so they can rejoin rooms before queued messages go out.
@@ -194,8 +206,9 @@ public final class Archilles: @unchecked Sendable {
         received += 1
         switch kind {
         case 1: if let ack = msg[1] as? Int { acks[ack]?(.success(msg.count > 2 ? msg[2] : NSNull())) }
+        case 8: if let ack = msg[1] as? Int { acks[ack]?(.failure(ArchillesError.failed)) }
         case 2: fire("signal", ["from": msg[1], "payload": msg[2]])
-        case 4: stopped = true; fire("refused")
+        case 4: stopped = true; giveUp(.refused); fire("refused")
         case 5: saved(msg)
         case 6:
             guard let id = msg[1] as? String, let item = outbox.removeValue(forKey: id) else { return }
@@ -208,7 +221,7 @@ public final class Archilles: @unchecked Sendable {
     private func sync(_ name: String) {
         guard let s = streams[name] else { return }
         s.syncing = true
-        write(Self.encode([5, name, s.last]))
+        write(Self.encode([5, name, s.last])!)
     }
 
     private func saved(_ msg: [Any]) {
@@ -230,6 +243,12 @@ public final class Archilles: @unchecked Sendable {
     // One at a time, at no more than half the server's rate limit.
     private func pump() {
         if pumping || currentId == nil { return }
+        // The server would hang up, and again after every reconnect.
+        for id in order {
+            guard case .string(let text) = outbox[id]!.raw, text.utf8.count > maxBytes else { continue }
+            order.removeAll { $0 == id }
+            outbox.removeValue(forKey: id)!.done(.failure(ArchillesError.tooLarge))
+        }
         let due = order.first { Date().timeIntervalSince(outbox[$0]!.sent) > 10 }
         if order.isEmpty { return }
         if let due { outbox[due]!.sent = Date(); write(outbox[due]!.raw) }
@@ -238,11 +257,12 @@ public final class Archilles: @unchecked Sendable {
     }
 
     // Bytes go after a 4-byte header length and the JSON array, which has null in their place.
-    private static func encode(_ msg: [Any]) -> URLSessionWebSocketTask.Message {
+    private static func encode(_ msg: [Any]) -> URLSessionWebSocketTask.Message? {
         var head = msg
         let slot = msg[0] is String ? 1 : 2
         let data = msg.count > slot ? msg[slot] as? Data : nil
         if data != nil { head[slot] = NSNull() }
+        guard JSONSerialization.isValidJSONObject(head) else { return nil } // the next line would crash the app
         let json = try! JSONSerialization.data(withJSONObject: head)
         guard let data else { return .string(String(decoding: json, as: UTF8.self)) }
         return .data(withUnsafeBytes(of: UInt32(json.count).bigEndian) { Data($0) } + json + data)

@@ -23,6 +23,15 @@ check('json echo', $c->request('echo', ['a' => ['é', null]]), ['a' => ['é', nu
 $bytes = implode('', array_map('chr', range(0, 255)));
 check('binary echo', $c->request('echo', new Bytes($bytes))->data, $bytes);
 check('server request', $c->request('ask me'), 42);
+foreach ([[ArchillesException::class, fn () => $c->request('fail')], [LengthException::class, fn () => $c->publish('s', str_repeat('x', 70000))]] as [$error, $bad]) {
+    try {
+        $bad();
+        $got = 'no error';
+    } catch (ArchillesException | LengthException $e) {
+        $got = $e::class;
+    }
+    check('error', $got, $error);
+}
 $saved = $live = [];
 $c->subscribe('s', function ($d, $seq) use (&$saved) { $saved[] = [$d, $seq]; });
 check('publish', array_map(fn ($i) => $c->publish('s', $i, "id-$i"), range(1, 20)), range(1, 20));

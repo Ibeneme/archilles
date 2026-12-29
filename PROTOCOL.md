@@ -16,7 +16,7 @@ Every text message is a JSON array. If the first item is a string, it is an even
 |---|---|---|
 | `["name", data]` | both | An event |
 | `["name", data, ackId]` | both | An event that wants a reply |
-| `[0, id, token, resumed, limit]` | server | You are connected. `limit` is the allowed messages per second |
+| `[0, id, token, resumed, limit]` | server | You are connected. `limit` is the allowed messages per second. `token` ends with `-` and the largest message you may send, in bytes |
 | `[1, ackId, value]` | both | The reply to `ackId` |
 | `[2, target, payload]` | client | WebRTC signal to a client that shares a room |
 | `[2, from, payload]` | server | WebRTC signal |
@@ -27,6 +27,9 @@ Every text message is a JSON array. If the first item is a string, it is an even
 | `[6, stream, id, data]` | client | Save this message |
 | `[6, id, seq]` | server | Saved as number `seq`. `seq` null means not allowed |
 | `[7, stream]` | client | Stop sending this stream |
+| `[8, ackId, reason]` | server | The handler for `ackId` failed |
+
+Ignore numbers you do not know.
 
 Control messages must start exactly as shown, without a space after `[`.
 
@@ -43,7 +46,7 @@ Numbers in a stream start at 1. Keep the last number you handled:
 - If `more` is true, send `[5, stream, last]` for the next page.
 - After reconnecting, and about once a minute, send `[5, stream, last]`.
 
-When saving, choose a random `id` and repeat the same message until `[6, id, ...]` arrives. A repeated id is never saved twice.
+When saving, choose a random `id` and repeat the same message until `[6, id, ...]` arrives. A repeated id is never saved twice. Do not send a message larger than the size at the end of `token`: the server hangs up, and would again after every retry.
 
 ## Resuming after a dropped connection
 

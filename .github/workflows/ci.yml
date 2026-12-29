@@ -26,15 +26,15 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with: { node-version: 22 }
       - run: cargo build --release --locked
       - run: node scripts/copy.js
       - run: npm test
         timeout-minutes: 5
       - run: node -e "fs.renameSync('archilles.node', process.platform + '-' + process.arch + '.node')"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: prebuild-${{ matrix.target }}
           path: ${{ matrix.target }}.node
@@ -48,12 +48,12 @@ jobs:
         image: redis:7
         ports: ['6379:6379']
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with: { node-version: 22 }
       - run: cargo build --release --locked && node scripts/copy.js && npm ci
       - run: python3 -m venv .venv && .venv/bin/pip install ./clients/python
-      - run: go vet ./... && go build -race -o "$RUNNER_TEMP/conformance" ./internal/conformance
+      - run: go vet ./... && go test . && go build -race -o "$RUNNER_TEMP/conformance" ./internal/conformance
         working-directory: clients/go
       - run: composer validate --strict
       - name: Test every client against a real server
@@ -67,8 +67,8 @@ jobs:
     runs-on: macos-15-intel # Apple Silicon machines are often unavailable
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with: { node-version: 22 }
       - run: cargo build --release --locked && node scripts/copy.js
       - run: swift build --product conformance
@@ -81,10 +81,10 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with: { node-version: 22 }
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with: { pattern: prebuild-*, path: prebuilds, merge-multiple: true }
       - run: npm test # uses the prebuilt add-on
       - run: npm pack
@@ -94,7 +94,7 @@ jobs:
           mkdir "$RUNNER_TEMP/app" && cd "$RUNNER_TEMP/app" && npm init -y && npm install "$tgz"
           node -e "require('archilles').createServer({ port: 0 }).then((io) => { console.log('port', io.port); io.close(); })"
           node --input-type=module -e "import 'archilles/client'; import 'archilles/webrtc'; import 'archilles/mesh'; import 'archilles/redis-adapter'; import 'archilles/redis-store'; import 'archilles/sqlite-store';"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with: { name: package, path: archilles-*.tgz, if-no-files-found: error }
 
   release:
@@ -105,7 +105,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with: { name: package }
       - run: gh release create "$GITHUB_REF_NAME" archilles-*.tgz --repo "$GITHUB_REPOSITORY" --title "Archilles $GITHUB_REF_NAME" --generate-notes
         env:

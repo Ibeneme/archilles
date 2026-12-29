@@ -7,60 +7,163 @@ const local = join(__dirname, 'archilles.node');
 const native = require(existsSync(local) ? local : `./prebuilds/${process.platform}-${process.arch}.node`);
 
 const PAGE = 100; // saved messages sent per request
+const PAGE_BYTES = 1024 * 1024; // a page stops after this much, with at least one message
+const READ_BYTES_PER_MS = 10000; // saved messages one client may read, so it cannot keep the server busy
+const BATCH = 1024 * 4; // items in a full batch of events, the same as in src/lib.rs
+const SHARE_SIZE = 256 * 1024; // messages leave JavaScript in groups of up to about this size
+const HERE_EVERY = 5000; // linked servers tell each other they are alive
+const GONE_AFTER = 15000;
+const ANSWER_WITHIN = 1000; // for questions to the other servers
+const MAX_WAITING = 1000; // stream requests one client may have waiting
 const log = (what) => (e) => console.error(`[archilles] ${what}:`, e);
-const isStream = (s) => typeof s === 'string' && s.length > 0 && s.length <= 200;
+// Badly formed Unicode is refused: Rust and databases would turn different names into the same one.
+const isStream = (s) => typeof s === 'string' && s.length > 0 && s.length <= 200 && s.isWellFormed();
+const isBytes = (d) => d instanceof ArrayBuffer || ArrayBuffer.isView(d);
+const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+function checkRange(options, min, max) {
+  for (const [name, value] of Object.entries(options)) {
+    if (!Number.isInteger(value) || value < min || value > max) throw new RangeError(`${name} must be a whole number from ${min} to ${max}`);
+  }
+}
 
 async function createServer({
-  port = 3000, host = '0.0.0.0', authorize = () => ({}),
-  maxMessagesPerSecond = 100, maxMessageBytes = 64 * 1024, maxQueue = 256, recoverMs = 0,
-  adapter, store, authorizeStream = () => false,
+  port = 3000, host = '0.0.0.0', authorize, origins,
+  maxClients = 100000, maxMessagesPerSecond = 100, maxMessageBytes = 64 * 1024, maxQueue = 256, maxQueueBytes = 16 * 1024 * 1024,
+  recoverMs = 0, authorizeMs = 10000, adapter, store, authorizeStream = () => false,
 } = {}) {
+  // Rust would silently turn Infinity or a larger number into a different limit.
+  checkRange({ maxClients, maxMessagesPerSecond, maxMessageBytes, maxQueue, maxQueueBytes }, 1, 2 ** 32 - 1);
+  checkRange({ recoverMs }, 0, 2 ** 32 - 1);
+  checkRange({ authorizeMs }, 1, 2 ** 31 - 1);
+  if (!authorize) {
+    if (!['127.0.0.1', '::1', 'localhost'].includes(host)) console.warn('[archilles] no authorize function: anyone who can reach this server can connect');
+    authorize = () => ({});
+  }
   const { encode, decode, event } = await import('./client/codec.js');
   const node = randomUUID();
   const sockets = new Map();
   const namespaces = new Map();
+  const nodes = new Map(); // other server -> when we last heard from it
+  const questions = new Map();
   let server;
 
   const toWire = (raw) => (typeof raw === 'string' ? raw : { b: Buffer.from(raw).toString('base64') });
   const fromWire = (w) => (typeof w === 'string' ? w : Buffer.from(w.b, 'base64'));
   const bytes = (raw) => (typeof raw === 'string' ? raw : Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength));
-  const share = (...message) => {
-    if (adapter) Promise.resolve().then(() => adapter.publish(JSON.stringify([node, ...message]))).catch(log('adapter publish failed'));
-  };
+  // Tells the other servers. Grouped, because each message on its own costs every one of them far more.
+  let outgoing = [], outgoingSize = 0;
+  function shareNow() {
+    if (!outgoing.length) return;
+    const text = `[${JSON.stringify(node)},[${outgoing}]]`;
+    outgoing = [];
+    outgoingSize = 0;
+    Promise.resolve().then(() => adapter.publish(text)).catch(log('adapter publish failed'));
+  }
+  function share(...message) {
+    if (!adapter) return;
+    const text = JSON.stringify(message);
+    if (outgoing.push(text) === 1) setImmediate(shareNow);
+    outgoingSize += text.length;
+    if (outgoingSize > SHARE_SIZE) shareNow();
+  }
   // Once per event loop turn, so messages sent together leave in one system call per client.
   let flushing = false;
   const flush = () => {
     if (flushing) return;
     flushing = true;
-    setImmediate(() => { flushing = false; server.flush(); });
+    setImmediate(() => { flushing = false; inOrder().flush(); });
   };
-  const send = (id, raw) => { server.send(id, bytes(raw)); flush(); };
-  const disconnect = (id) => { server.disconnect(id); flush(); };
+  // Text messages wait here until something must come after them.
+  let lines = [], linesSize = 0;
+  const inOrder = () => {
+    if (lines.length) {
+      const text = lines.join('\n');
+      lines = [];
+      linesSize = 0;
+      server.sendAll(text);
+    }
+    return server;
+  };
+  const send = (id, raw) => {
+    if (typeof raw === 'string') {
+      lines.push(`${id} ${raw}`);
+      if ((linesSize += raw.length) > SHARE_SIZE) inOrder();
+    } else inOrder().send(id, bytes(raw));
+    flush();
+  };
+  function disconnect(id) {
+    const state = sockets.get(id);
+    if (state) state.ended = true; // ignore messages already on their way
+    inOrder().disconnect(id);
+    flush();
+  }
   function publish(room, raw, except) {
-    server.publish(room, bytes(raw), except);
+    inOrder().publish(room, bytes(raw), except);
     flush();
     share('room', room, toWire(raw), except);
   }
   function fromOtherServer(text) {
     try {
-      const [from, kind, ...rest] = JSON.parse(text);
+      const [from, messages] = JSON.parse(text);
       if (from === node) return;
-      if (kind === 'room') { server.publish(rest[0], fromWire(rest[1]), rest[2] ?? undefined); flush(); }
-      else if (kind === 'signal') server.signal(rest[0], rest[1], rest[2], JSON.stringify(rest[3]));
+      if (!nodes.has(from)) share('here'); // so a new server knows us at once
+      nodes.set(from, Date.now());
+      for (const message of messages) receiveShared(from, message);
+    } catch (e) { log('bad message from adapter')(e); }
+  }
+  function receiveShared(from, [kind, ...rest]) {
+    try {
+      if (kind === 'room') { inOrder().publish(rest[0], fromWire(rest[1]), rest[2] ?? undefined); flush(); }
+      else if (kind === 'signal') inOrder().signal(rest[0], rest[1], rest[2], JSON.stringify(rest[3]));
+      else if (kind === 'drop') dropLocal(rest[0]);
+      else if (kind === 'gone') nodes.delete(from);
+      else if (kind === 'ask') share('answer', from, rest[0], rest[1] === 'count' ? server.count(rest[2]) : localMembers(rest[2]));
+      else if (kind === 'answer' && rest[0] === node) questions.get(rest[1])?.(from, rest[2]);
     } catch (e) { log('bad message from adapter')(e); }
   }
 
-  // Rooms are kept apart per namespace. Stream rooms have no leading slash, so they cannot collide.
+  const localMembers = (room) => server.members(room).flatMap((id) => (sockets.has(id) ? [{ id, data: sockets.get(id).socket.data }] : []));
+  const dropLocal = (room) => server.members(room).forEach(disconnect);
+  // Asks every linked server. One that does not answer in time has probably crashed, and is left out.
+  function ask(what, room) {
+    const answers = [what === 'count' ? server.count(room) : localMembers(room)];
+    const missing = new Set([...nodes].filter(([, seen]) => Date.now() - seen < GONE_AFTER).map(([id]) => id));
+    if (!missing.size) return Promise.resolve(answers);
+    return new Promise((resolve) => {
+      const id = randomUUID();
+      const done = () => { clearTimeout(timer); questions.delete(id); resolve(answers); };
+      const timer = setTimeout(done, ANSWER_WITHIN);
+      questions.set(id, (from, answer) => {
+        if (!missing.delete(from)) return;
+        answers.push(answer);
+        if (!missing.size) done();
+      });
+      share('ask', id, what, room);
+    });
+  }
+  const target = (room) => ({
+    emit: (name, data) => publish(room, event(name, data)),
+    members: async () => (await ask('members', room)).flat(),
+    count: async () => (await ask('count', room)).reduce((a, b) => a + b),
+    disconnect: () => { dropLocal(room); share('drop', room); },
+  });
+
+  // Rooms are kept apart per namespace. Everyone in a namespace is in its "all" room. Stream and "all" rooms have no leading slash, so they cannot collide.
   function namespace(path) {
     if (!path.startsWith('/')) throw new Error('namespace must start with /');
     if (!namespaces.has(path)) {
       const room = (name) => `${path}\0${name}`;
+      const all = `all\0${path}`;
       const ns = {
-        room, onConnection: () => {}, checks: [],
+        room, all, onConnection: [], checks: [],
         api: {
-          on: (_, fn) => { ns.onConnection = fn; },
+          on: (name, fn) => {
+            if (name !== 'connection') throw new Error(`unknown event "${name}": a server has only "connection"`);
+            ns.onConnection.push(fn);
+          },
           use: (fn) => { ns.checks.push(fn); },
-          to: (name) => ({ emit: (ev, data) => publish(room(name), event(ev, data)) }),
+          to: (name) => target(room(name)),
+          ...target(all),
         },
       };
       namespaces.set(path, ns);
@@ -68,12 +171,13 @@ async function createServer({
     return namespaces.get(path);
   }
 
-  async function open(id, path) {
+  async function open(id, request) {
+    const [path, ip, headers] = JSON.parse(request);
     const handlers = new Map();
     const acks = new Map();
     let nextAck = 1;
     const socket = {
-      id,
+      id, ip, headers, data: {},
       on: (name, fn) => { handlers.set(name, [...(handlers.get(name) ?? []), fn]); },
       off: (name, fn) => { handlers.set(name, (handlers.get(name) ?? []).filter((f) => f !== fn)); },
       emit: (name, data) => send(id, event(name, data)),
@@ -88,42 +192,55 @@ async function createServer({
       }),
       disconnect: () => disconnect(id),
     };
-    const state = { socket, handlers, acks, pending: [], ready: false };
+    const state = { socket, handlers, acks, pending: [], ready: false, ended: false, turns: new Map(), waiting: 0, readAt: 0 };
     sockets.set(id, state);
+    const failed = (e) => { log('authorize, middleware or connection handler error')(e); disconnect(id); };
     try {
-      socket.url = new URL(path, 'http://x');
+      socket.url = new URL(`http://x${path}`); // not new URL(path, base): "//x/admin" would become "/admin" behind a proxy's back
       const ns = namespaces.get(socket.url.pathname) ?? namespace('/');
       socket.join = (room) => server.join(id, ns.room(room));
       socket.leave = (room) => server.leave(id, ns.room(room));
       socket.to = (room) => ({ emit: (name, data) => publish(ns.room(room), event(name, data), id) });
-      socket.user = await authorize(socket.url);
-      let allowed = Boolean(socket.user);
-      for (const check of ns.checks) allowed = allowed && (await check(socket)) !== false;
+      socket.broadcast = { emit: (name, data) => publish(ns.all, event(name, data), id) };
+      const check = async () => {
+        // Browsers always say which site opened a WebSocket. Other programs send no origin.
+        const site = headers.origin ?? (headers['sec-fetch-site'] === 'cross-site' ? 'unknown' : undefined);
+        if (origins && site !== undefined && !origins.includes(site)) return false;
+        socket.user = await authorize(socket.url, { ip, headers });
+        if (!socket.user) return false;
+        for (const fn of ns.checks) if ((await fn(socket)) === false) return false;
+        return true;
+      };
+      let timer;
+      const late = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`no answer within ${authorizeMs} ms`)), authorizeMs);
+      });
+      const allowed = await Promise.race([check(), late]).finally(() => clearTimeout(timer));
       if (!sockets.has(id)) return; // left while we were checking
       if (!allowed) {
         send(id, '[4]');
         return disconnect(id);
       }
-      server.hello(id);
+      server.join(id, ns.all);
+      inOrder().hello(id);
       flush();
       state.ready = true;
-      ns.onConnection(socket);
-    } catch (e) {
-      log('authorize, middleware or connection handler error')(e);
-      return disconnect(id);
-    }
+      for (const fn of ns.onConnection) Promise.resolve(fn(socket)).catch(failed);
+    } catch (e) { return failed(e); }
     state.pending.splice(0).forEach((raw) => receive(state, raw));
   }
 
   async function receive(state, raw) {
     const { socket, handlers, acks } = state;
+    if (state.ended) return;
+    let refuse = () => {};
     try {
       const msg = decode(raw);
       const [type, a, b, c] = msg;
       if (type === 1) return void acks.get(a)?.resolve(b);
-      if (type === 5) return await sendSaved(socket, a, b);
-      if (type === 6) return await save(socket, a, b, c);
-      if (type === 7) return void (isStream(a) && server.leave(socket.id, `stream\0${a}`));
+      if (type === 5) return inTurn(state, a, () => sendSaved(state, a, b));
+      if (type === 6) return inTurn(state, a, () => save(socket, a, b, c));
+      if (type === 7) return inTurn(state, a, () => server.leave(socket.id, `stream\0${a}`));
       if (typeof type !== 'string' || type === 'disconnect') return; // clients may not fake a disconnect
       let replied = b === undefined;
       const reply = (value) => {
@@ -131,20 +248,58 @@ async function createServer({
         replied = true;
         send(socket.id, encode([1, b, value]));
       };
+      refuse = () => {
+        if (replied) return;
+        replied = true;
+        send(socket.id, JSON.stringify([8, b, 'the server failed to handle this'])); // the reason stays in the log
+      };
       for (const fn of handlers.get(type) ?? []) await fn(a, reply);
-    } catch (e) { log('bad message or handler error')(e.message); }
+    } catch (e) {
+      log('bad message or handler error')(e?.message ?? e); // code may throw anything, even nothing
+      refuse();
+    }
+  }
+
+  // Handles one client's requests for a stream one after another, however long the permission checks take.
+  function inTurn(state, stream, work) {
+    if (!isStream(stream)) return;
+    if (++state.waiting > MAX_WAITING) return disconnect(state.socket.id);
+    const turn = (state.turns.get(stream) ?? Promise.resolve())
+      .then(() => (state.ended ? undefined : work()))
+      .catch((e) => log('stream error')(e?.message ?? e))
+      .then(() => {
+        state.waiting--;
+        if (state.turns.get(stream) === turn) state.turns.delete(stream);
+      });
+    state.turns.set(stream, turn);
   }
 
   // Client asks for saved messages after number `after`.
-  async function sendSaved(socket, stream, after) {
-    if (!isStream(stream) || !Number.isSafeInteger(after) || after < 0) return;
-    if (!store || !(await authorizeStream(socket, stream, 'read'))) return send(socket.id, JSON.stringify([5, stream, null]));
+  async function sendSaved(state, stream, after) {
+    const { socket } = state;
+    if (!Number.isSafeInteger(after) || after < 0) return;
+    if (!store || !(await authorizeStream(socket, stream, 'read'))) {
+      server.leave(socket.id, `stream\0${stream}`); // it may have been allowed before
+      return send(socket.id, JSON.stringify([5, stream, null]));
+    }
     server.join(socket.id, `stream\0${stream}`); // join first, so nothing falls between history and live
+    for (let wait; (wait = state.readAt - Date.now()) > 0;) await sleep(wait);
+    if (state.ended) return;
     const rows = await store.read(stream, after, PAGE);
-    send(socket.id, JSON.stringify([5, stream, after, rows, rows.length === PAGE]));
+    const page = [];
+    let size = 0;
+    for (const row of rows) {
+      const text = JSON.stringify(row);
+      if (page.length && size + text.length > PAGE_BYTES) break;
+      size += text.length;
+      page.push(text);
+    }
+    state.readAt = Math.max(Date.now(), state.readAt) + size / READ_BYTES_PER_MS;
+    const more = page.length < rows.length || rows.length === PAGE;
+    send(socket.id, `[5,${JSON.stringify(stream)},${after},[${page}],${more}]`);
   }
   async function save(socket, stream, id, data) {
-    if (!isStream(stream) || typeof id !== 'string' || !id || id.length > 100) return;
+    if (typeof id !== 'string' || !id || id.length > 100) return;
     const ok = store && (await authorizeStream(socket, stream, 'write'));
     send(socket.id, JSON.stringify([6, id, ok ? await append(stream, data, id) : null]));
   }
@@ -152,6 +307,7 @@ async function createServer({
   async function append(stream, data, id = randomUUID()) {
     if (!store) throw new Error('createServer needs a store to save messages');
     if (!isStream(stream)) throw new TypeError('stream must be a string of 1 to 200 characters');
+    if (isBytes(data)) throw new TypeError('saved messages must be JSON, not bytes');
     const seq = await store.append(stream, id, data ?? null);
     publish(`stream\0${stream}`, JSON.stringify([5, stream, seq - 1, [[seq, data ?? null]], false]));
     return seq;
@@ -164,27 +320,67 @@ async function createServer({
     }
   }
 
-  const options = { host, port, maxPerSecond: maxMessagesPerSecond, maxMessage: maxMessageBytes, maxQueue, recoverMs };
+  const options = { host, port, maxPerSecond: maxMessagesPerSecond, maxMessage: maxMessageBytes, maxQueue, maxQueueBytes, recoverMs, maxClients };
   namespace('/');
-  server = await native.listen(options, ({ kind, id, data, bin }) => {
-    if (kind === 'open') return void open(id, data);
-    if (kind === 'signal') return share('signal', ...JSON.parse(data));
+  const [OPEN, , SIGNAL, GONE] = [0, 1, 2, 3]; // as in src/lib.rs
+  function onEvent(kind, id, data, bin) {
+    if (kind === OPEN) return void open(id, data);
+    if (kind === SIGNAL) return share('signal', ...JSON.parse(data));
     const state = sockets.get(id);
     if (!state) return;
-    if (kind === 'close') {
+    if (kind === GONE) {
       sockets.delete(id);
+      state.ended = true;
       if (state.ready) closed(state);
     } else if (state.ready) receive(state, bin ?? data);
     else if (state.pending.length < 32) state.pending.push(bin ?? data);
-  });
+  }
+  function onEvents(batch) {
+    for (let i = 0; i < batch.length; i += 4) onEvent(batch[i], batch[i + 1], batch[i + 2], batch[i + 3]);
+    if (batch.length === BATCH) setImmediate(() => onEvents(server.take())); // there may be more
+  }
+  const early = []; // clients can connect before listen() has returned
+  server = await native.listen(options, (batch) => { if (server) onEvents(batch); else early.push(batch); });
+  early.splice(0).forEach(onEvents);
   try { await adapter?.subscribe(fromOtherServer); } catch (e) { server.close(); throw e; }
+  let alive;
+  if (adapter) {
+    share('here');
+    alive = setInterval(() => {
+      share('here');
+      for (const [id, seen] of nodes) if (Date.now() - seen > GONE_AFTER) nodes.delete(id);
+    }, HERE_EVERY).unref();
+  }
+  function close() {
+    clearInterval(alive);
+    inOrder().close();
+    adapter?.close?.();
+  }
+  // Sends clients away a few at a time, so they do not all reach the other servers in the same second.
+  async function shutdown(ms = 10000) {
+    server.drain();
+    const start = Date.now();
+    const total = sockets.size;
+    let sent = 0;
+    for (const id of [...sockets.keys()]) {
+      disconnect(id);
+      const early = (++sent / total) * ms - (Date.now() - start);
+      if (early > 10) await sleep(early);
+    }
+    while (sockets.size) await sleep(20); // the native side drops whoever does not leave within 5 seconds
+    share('gone');
+    await sleep(50); // lets the message out
+    close();
+  }
 
   return {
     port: server.port,
     ...namespace('/').api,
     of: (path) => namespace(path).api,
     append,
-    close: () => { server.close(); adapter?.close?.(); },
+    stats: () => ({ ...server.counts(), servers: nodes.size + 1 }),
+    shutdown,
+    close,
   };
 }
 module.exports = { createServer };

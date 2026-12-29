@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"strings"
 	"sync"
 	"time"
 
@@ -40,6 +41,11 @@ func main() {
 	}
 	check("binary echo", must(c.Request(ctx, "echo", append([]byte{}, all...))).Bytes, all)
 	check("server request", string(must(c.Request(ctx, "ask me", nil)).JSON), "42")
+
+	_, err := c.Request(ctx, "fail", nil)
+	check("failing handler", err != nil && ctx.Err() == nil, true)
+	_, err = c.Publish(ctx, "s", strings.Repeat("x", 70000))
+	check("too large", err, archilles.ErrTooLarge)
 
 	var mu sync.Mutex
 	var saved, want []int64

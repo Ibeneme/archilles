@@ -12,15 +12,17 @@ import (
 	"fmt"
 	"log"
 	mrand "math/rand"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
 
 var (
-	ErrOffline = errors.New("archilles: offline and the queue is full")
-	ErrRefused = errors.New("archilles: refused by the server")
-	ErrClosed  = errors.New("archilles: client closed")
+	ErrOffline  = errors.New("archilles: offline and the queue is full")
+	ErrRefused  = errors.New("archilles: refused by the server")
+	ErrClosed   = errors.New("archilles: client closed")
+	ErrTooLarge = errors.New("archilles: message is larger than the server allows")
 )
 
 const (
@@ -77,6 +79,11 @@ type saved struct {
 	done chan savedResult
 }
 
+type answer struct {
+	data Data
+	err  error
+}
+
 type savedResult struct {
 	seq int64
 	err error
@@ -96,8 +103,9 @@ type Client struct {
 	received  int64
 	nextAck   int64
 	gap       time.Duration
+	maxBytes  int // 0 when the server did not say
 	handlers  map[string][]Handler
-	acks      map[int64]chan Data
+	acks      map[int64]chan answer
 	streams   map[string]*stream
 	outbox    map[string]*saved
 	order     []string
@@ -112,7 +120,7 @@ type Client struct {
 // Connect starts connecting in the background and returns at once.
 func Connect(url string, opt *Options) *Client {
 	c := &Client{
-		url: url, handlers: map[string][]Handler{}, acks: map[int64]chan Data{},
+		url: url, handlers: map[string][]Handler{}, acks: map[int64]chan answer{},
 		streams: map[string]*stream{}, outbox: map[string]*saved{},
 		outReady: make(chan struct{}, 1), taskReady: make(chan struct{}, 1), pumpReady: make(chan struct{}, 1),
 	}
@@ -157,13 +165,13 @@ func (c *Client) Emit(name string, data any) error {
 
 // Request sends an event and waits for the reply or for ctx to end.
 func (c *Client) Request(ctx context.Context, name string, data any) (Data, error) {
-	answer := make(chan Data, 1)
+	reply := make(chan answer, 1)
 	c.mu.Lock()
 	c.nextAck++
 	ack := c.nextAck
 	raw, err := encode(name, data, ack)
 	if err == nil {
-		c.acks[ack] = answer
+		c.acks[ack] = reply
 		err = c.send(raw)
 	}
 	c.mu.Unlock()
@@ -172,8 +180,8 @@ func (c *Client) Request(ctx context.Context, name string, data any) (Data, erro
 		return Data{}, err
 	}
 	select {
-	case d := <-answer:
-		return d, nil
+	case a := <-reply:
+		return a.data, a.err
 	case <-ctx.Done():
 		return Data{}, ctx.Err()
 	case <-c.ctx.Done():
@@ -394,6 +402,10 @@ func (c *Client) hello(ctx context.Context, cancel func(), l link, msg message, 
 	_ = json.Unmarshal(msg.at(2), &c.token)
 	_ = json.Unmarshal(msg.at(3), &c.recovered)
 	_ = json.Unmarshal(msg.at(4), &limit)
+	c.maxBytes = 0
+	if _, size, ok := strings.Cut(c.token, "-"); ok {
+		c.maxBytes, _ = strconv.Atoi(size)
+	}
 	if !c.recovered {
 		c.received = 1
 	}
@@ -500,7 +512,10 @@ func (c *Client) pump() (wait time.Duration, sent bool) {
 		return time.Second, false
 	}
 	for _, id := range c.order {
-		if m := c.outbox[id]; time.Since(m.sent) > retryPublish {
+		// The server would hang up, and again after every reconnect.
+		if m := c.outbox[id]; c.maxBytes > 0 && len(m.raw.body) > c.maxBytes {
+			finish(m, savedResult{err: ErrTooLarge})
+		} else if time.Since(m.sent) > retryPublish {
 			m.sent = time.Now()
 			c.write(m.raw)
 			return c.gap, true
@@ -533,12 +548,18 @@ func (c *Client) receive(msg message) {
 		return
 	}
 	switch msg.kind {
-	case 1:
+	case 1, 8:
 		var ack int64
 		_ = json.Unmarshal(msg.at(1), &ack)
 		if ch := c.acks[ack]; ch != nil {
 			delete(c.acks, ack)
-			ch <- msg.data(2)
+			if msg.kind == 8 {
+				var reason string
+				_ = json.Unmarshal(msg.at(2), &reason)
+				ch <- answer{err: errors.New("archilles: " + reason)}
+			} else {
+				ch <- answer{data: msg.data(2)}
+			}
 		}
 	case 2:
 		body, _ := json.Marshal(map[string]json.RawMessage{"from": msg.at(1), "payload": msg.at(2)})
